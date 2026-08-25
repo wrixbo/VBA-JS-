@@ -1,0 +1,2814 @@
+﻿Option Explicit
+
+' ======================================================
+' 一、用户配置区
+' ======================================================
+
+' 刷新范围模式：
+' 0 = 全文
+' 1 = 按物理页码范围
+' 2 = 当前选区
+Private Const FORMAT_SCOPE_MODE As Long = 0
+
+' 仅当 FORMAT_SCOPE_MODE = 1 时生效
+Private Const FORMAT_START_PAGE As Long = 1
+
+' 结束页：
+' 0 = 一直到文档末尾
+' 其他数字 = 指定结束页，包含该页
+Private Const FORMAT_END_PAGE As Long = 0
+
+' 是否额外跳过物理首页
+Private Const SKIP_FIRST_PAGE As Boolean = True
+
+' 是否跳过 Word 自动生成的目录
+Private Const SKIP_TABLES_OF_CONTENTS As Boolean = True
+
+' 是否格式化“首页不同”情况下的首页页眉、页脚
+Private Const FORMAT_FIRST_PAGE_HEADER_FOOTER As Boolean = False
+
+' 是否把文本框文字统一视为正文
+Private Const FORMAT_TEXT_FRAMES_AS_BODY As Boolean = False
+
+' 是否处理正文中的图片、图形、图表和嵌入式对象
+Private Const FORMAT_FIGURES As Boolean = True
+
+' 是否把浮动图片水平居中到页边距区域
+Private Const CENTER_FLOATING_FIGURES As Boolean = True
+
+' 是否把“图1、表1”等现有题注统一为“图表1、图表2……”
+Private Const UNIFY_FIGURE_TABLE_CAPTIONS As Boolean = True
+
+' 统一题注的序列标签
+Private Const UNIFIED_CAPTION_LABEL As String = "图表"
+
+
+' ======================================================
+' 二、自定义样式名称
+' ======================================================
+
+Private Const STYLE_BODY As String = "统一格式-正文"
+Private Const STYLE_HEADING1 As String = "统一格式-一级标题"
+Private Const STYLE_HEADING2 As String = "统一格式-二级标题"
+Private Const STYLE_HEADING3 As String = "统一格式-三级标题"
+Private Const STYLE_FOOTNOTE As String = "统一格式-脚注"
+Private Const STYLE_HEADER As String = "统一格式-页眉"
+Private Const STYLE_FOOTER As String = "统一格式-页脚"
+Private Const STYLE_FIGURE As String = "统一格式-图片"
+Private Const STYLE_CAPTION As String = "统一格式-图表题注"
+Private Const STYLE_SOURCE As String = "统一格式-资料来源"
+
+
+' ======================================================
+' 三、主入口
+' ======================================================
+
+Public Sub FormatWholeDocument()
+
+    Dim mainScope As Range
+    Dim oldScreenUpdating As Boolean
+    Dim currentStep As String
+
+    Dim errorNumber As Long
+    Dim errorDescription As String
+    Dim errorSource As String
+
+    On Error GoTo ErrorHandler
+
+    oldScreenUpdating = Application.ScreenUpdating
+    Application.ScreenUpdating = False
+
+    currentStep = "1. 获取刷新范围"
+    Set mainScope = GetMainFormatRange(ActiveDocument)
+
+    If mainScope Is Nothing Then
+        Err.Raise vbObjectError + 1000, _
+                  "FormatWholeDocument", _
+                  "没有取得有效的格式刷新范围。"
+    End If
+
+    If mainScope.Start >= mainScope.End Then
+        Err.Raise vbObjectError + 1001, _
+                  "FormatWholeDocument", _
+                  "指定的刷新范围为空，请检查页码或选区。"
+    End If
+
+    currentStep = "2. 创建正文样式"
+    FormatBodyText
+
+    currentStep = "3. 创建标题样式"
+    FormatHeadings
+
+    currentStep = "4. 创建脚注样式"
+    FormatFootnotes
+
+    currentStep = "5. 创建页眉页脚样式"
+    FormatHeaderFooter
+
+    currentStep = "6. 创建图片和图表题注样式"
+    FormatFigureCaptionStyles
+
+    currentStep = "7. 刷新文字样式"
+    RefreshStyle mainScope
+
+    currentStep = "8. 统一图表题注编号"
+    UnifyFigureTableCaptions mainScope
+
+    currentStep = "9. 格式化表格"
+    FormatTablesComprehensive mainScope
+
+    currentStep = "10. 格式化图片"
+    FormatFiguresComprehensive mainScope
+
+    ' 图片处理发生在表格处理之后。
+    ' 最后再清理一次表格内部可能残留的“段前行单位”，
+    ' 防止相邻图表的表后间距误落入下一张表。
+    currentStep = "11. 清理表格内部残留段前间距"
+    ClearTableInternalBeforeSpacing mainScope
+
+    currentStep = "12. 更新图表题注编号"
+    UpdateUnifiedCaptionFields mainScope
+
+    Application.ScreenUpdating = oldScreenUpdating
+
+    MsgBox "全文格式统一完成！", vbInformation
+    Exit Sub
+
+ErrorHandler:
+
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+    errorSource = Err.Source
+
+    Application.ScreenUpdating = oldScreenUpdating
+
+    MsgBox "出错步骤：" & currentStep & vbCrLf & vbCrLf & _
+           "错误号：" & errorNumber & vbCrLf & _
+           "错误说明：" & errorDescription & vbCrLf & _
+           "错误来源：" & errorSource, _
+           vbExclamation, _
+           "格式统一失败"
+
+End Sub
+
+
+' ======================================================
+' 四、正文样式
+' ======================================================
+
+Private Sub FormatBodyText()
+
+    Dim st As Style
+
+    Set st = EnsureParagraphStyle( _
+                STYLE_BODY, _
+                ActiveDocument.Styles(wdStyleNormal))
+
+    With st.Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 14
+        .Bold = False
+        .Color = wdColorBlack
+    End With
+
+    With st.paragraphFormat
+        .outlineLevel = wdOutlineLevelBodyText
+        .LineSpacingRule = wdLineSpaceExactly
+        .LineSpacing = 28
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 28
+    End With
+
+End Sub
+
+
+' ======================================================
+' 五、标题样式
+' ======================================================
+
+Private Sub FormatHeadings()
+
+    ConfigureHeadingStyle _
+        STYLE_HEADING1, _
+        15, _
+        wdOutlineLevel1
+
+    ConfigureHeadingStyle _
+        STYLE_HEADING2, _
+        14, _
+        wdOutlineLevel2
+
+    ConfigureHeadingStyle _
+        STYLE_HEADING3, _
+        14, _
+        wdOutlineLevel3
+
+End Sub
+
+
+Private Sub ConfigureHeadingStyle( _
+    ByVal styleName As String, _
+    ByVal fontSize As Single, _
+    ByVal outlineLevel As WdOutlineLevel)
+
+    Dim st As Style
+
+    Set st = EnsureParagraphStyle( _
+                styleName, _
+                ActiveDocument.Styles(wdStyleNormal))
+
+    With st.Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = fontSize
+        .Bold = True
+        .Color = wdColorBlack
+    End With
+
+    With st.paragraphFormat
+        .outlineLevel = outlineLevel
+        .LineSpacingRule = wdLineSpaceExactly
+        .LineSpacing = 28
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 28
+    End With
+
+End Sub
+
+
+' ======================================================
+' 六、脚注样式
+' ======================================================
+
+Private Sub FormatFootnotes()
+
+    Dim st As Style
+
+    Set st = EnsureParagraphStyle( _
+                STYLE_FOOTNOTE, _
+                ActiveDocument.Styles(wdStyleNormal))
+
+    With st.Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 9
+        .Bold = False
+        .Color = wdColorBlack
+    End With
+
+    With st.paragraphFormat
+        .outlineLevel = wdOutlineLevelBodyText
+        .LineSpacingRule = wdLineSpaceSingle
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+
+        ' 取消：
+        ' ① 如果定义了文档网格，则自动调整右缩进
+        ' ② 如果定义了文档网格，则对齐到网格
+        .AutoAdjustRightIndent = False
+        .DisableLineHeightGrid = True
+    End With
+
+    ' 脚注不使用首行、左侧或右侧缩进。
+    SetParagraphFormatNoIndent st.paragraphFormat
+
+End Sub
+
+
+' ======================================================
+' 七、页眉、页脚样式
+' ======================================================
+
+Private Sub FormatHeaderFooter()
+
+    Dim stHeader As Style
+    Dim stFooter As Style
+
+    Set stHeader = EnsureParagraphStyle( _
+                        STYLE_HEADER, _
+                        ActiveDocument.Styles(wdStyleNormal))
+
+    With stHeader.Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 10.5
+        .Bold = True
+        .Color = wdColorBlack
+    End With
+
+    With stHeader.paragraphFormat
+        .outlineLevel = wdOutlineLevelBodyText
+        .LineSpacingRule = wdLineSpaceSingle
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+    End With
+
+    SetParagraphFormatNoIndent stHeader.paragraphFormat
+
+    Set stFooter = EnsureParagraphStyle( _
+                        STYLE_FOOTER, _
+                        ActiveDocument.Styles(wdStyleNormal))
+
+    With stFooter.Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 10.5
+        .Bold = False
+        .Color = wdColorBlack
+    End With
+
+    With stFooter.paragraphFormat
+        .outlineLevel = wdOutlineLevelBodyText
+        .LineSpacingRule = wdLineSpaceSingle
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+    End With
+
+    SetParagraphFormatNoIndent stFooter.paragraphFormat
+
+End Sub
+
+
+' ======================================================
+' 八、图片段落和图表题注样式
+' ======================================================
+
+Private Sub FormatFigureCaptionStyles()
+
+    Dim stFigure As Style
+    Dim stCaption As Style
+    Dim stSource As Style
+
+    ' --------------------------------------------------
+    ' 图片所在段落
+    ' --------------------------------------------------
+    Set stFigure = EnsureParagraphStyle( _
+                        STYLE_FIGURE, _
+                        ActiveDocument.Styles(wdStyleNormal))
+
+    With stFigure.Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 10.5
+        .Bold = False
+        .Color = wdColorBlack
+    End With
+
+    With stFigure.paragraphFormat
+        .outlineLevel = wdOutlineLevelBodyText
+        .LineSpacingRule = wdLineSpaceSingle
+        .Alignment = wdAlignParagraphCenter
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .AutoAdjustRightIndent = False
+        .DisableLineHeightGrid = True
+    End With
+
+    SetParagraphFormatNoIndent stFigure.paragraphFormat
+
+    ' --------------------------------------------------
+    ' 图表题注/标题
+    ' 位于图表上方，小四（12磅）
+    ' --------------------------------------------------
+    Set stCaption = EnsureParagraphStyle( _
+                         STYLE_CAPTION, _
+                         ActiveDocument.Styles(wdStyleNormal))
+
+    With stCaption.Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 12
+        .Bold = False
+        .Color = wdColorBlack
+    End With
+
+    With stCaption.paragraphFormat
+        .outlineLevel = wdOutlineLevelBodyText
+        .Alignment = wdAlignParagraphCenter
+        .LineSpacingRule = wdLineSpaceExactly
+        .LineSpacing = 28
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .AutoAdjustRightIndent = False
+        .DisableLineHeightGrid = True
+    End With
+
+    SetParagraphFormatTwoCharacterIndent _
+        stCaption.paragraphFormat, _
+        12
+
+    ' --------------------------------------------------
+    ' 图表后的资料来源
+    ' 左对齐，小四（12磅）
+    ' --------------------------------------------------
+    Set stSource = EnsureParagraphStyle( _
+                        STYLE_SOURCE, _
+                        ActiveDocument.Styles(wdStyleNormal))
+
+    With stSource.Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 12
+        .Bold = False
+        .Color = wdColorBlack
+    End With
+
+    With stSource.paragraphFormat
+        .outlineLevel = wdOutlineLevelBodyText
+        .Alignment = wdAlignParagraphLeft
+        .LineSpacingRule = wdLineSpaceSingle
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .AutoAdjustRightIndent = False
+        .DisableLineHeightGrid = True
+    End With
+
+    SetParagraphFormatTwoCharacterIndent _
+        stSource.paragraphFormat, _
+        12
+
+    EnsureUnifiedCaptionLabel
+
+End Sub
+
+
+' ======================================================
+' 九、按 StoryType 刷新样式
+' ======================================================
+
+Private Sub RefreshStyle(ByVal mainScope As Range)
+
+    Dim mainStory As Range
+
+    Set mainStory = _
+        ActiveDocument.StoryRanges(wdMainTextStory).Duplicate
+
+    ApplyMainStoryStyles mainStory, mainScope
+    ApplyFootnotesWithinScope mainScope
+    ApplyEndnotesWithinScope mainScope
+    ApplyHeadersFootersWithinScope mainScope
+
+    If FORMAT_TEXT_FRAMES_AS_BODY Then
+        ApplyTextFrameStories
+    End If
+
+End Sub
+
+
+Private Sub ApplyHeadersFootersWithinScope( _
+    ByVal mainScope As Range)
+
+    Dim sec As Section
+    Dim hdr As HeaderFooter
+    Dim ftr As HeaderFooter
+
+    For Each sec In ActiveDocument.Sections
+
+        If RangesIntersect(sec.Range, mainScope) Then
+
+            For Each hdr In sec.Headers
+
+                If hdr.Exists Then
+
+                    If ShouldFormatHeaderFooterRange(hdr.Range) Then
+
+                        Select Case hdr.Range.StoryType
+
+                            Case wdPrimaryHeaderStory, _
+                                 wdEvenPagesHeaderStory, _
+                                 wdFirstPageHeaderStory
+
+                                ApplyStyleToEveryParagraph _
+                                    hdr.Range, _
+                                    STYLE_HEADER, _
+                                    True
+
+                        End Select
+
+                    End If
+
+                End If
+
+            Next hdr
+
+            For Each ftr In sec.Footers
+
+                If ftr.Exists Then
+
+                    If ShouldFormatHeaderFooterRange(ftr.Range) Then
+
+                        Select Case ftr.Range.StoryType
+
+                            Case wdPrimaryFooterStory, _
+                                 wdEvenPagesFooterStory, _
+                                 wdFirstPageFooterStory
+
+                                ApplyStyleToEveryParagraph _
+                                    ftr.Range, _
+                                    STYLE_FOOTER, _
+                                    True
+
+                        End Select
+
+                    End If
+
+                End If
+
+            Next ftr
+
+        End If
+
+    Next sec
+
+End Sub
+
+
+Private Function ShouldFormatHeaderFooterRange( _
+    ByVal targetRange As Range) As Boolean
+
+    Select Case targetRange.StoryType
+
+        Case wdFirstPageHeaderStory, _
+             wdFirstPageFooterStory
+
+            ShouldFormatHeaderFooterRange = _
+                FORMAT_FIRST_PAGE_HEADER_FOOTER
+
+        Case Else
+
+            ShouldFormatHeaderFooterRange = True
+
+    End Select
+
+End Function
+
+
+Private Sub ApplyTextFrameStories()
+
+    Dim currentStory As Range
+    Dim nextStory As Range
+
+    Dim previousStart As Long
+    Dim previousEnd As Long
+    Dim loopGuard As Long
+
+    On Error Resume Next
+    Set currentStory = _
+        ActiveDocument.StoryRanges(wdTextFrameStory)
+    On Error GoTo 0
+
+    Do While Not currentStory Is Nothing
+
+        ApplyStyleToEveryParagraph _
+            currentStory, _
+            STYLE_BODY
+
+        previousStart = currentStory.Start
+        previousEnd = currentStory.End
+
+        Set nextStory = currentStory.NextStoryRange
+
+        If nextStory Is Nothing Then Exit Do
+
+        If nextStory.Start = previousStart And _
+           nextStory.End = previousEnd Then
+            Exit Do
+        End If
+
+        Set currentStory = nextStory
+
+        loopGuard = loopGuard + 1
+        If loopGuard > 10000 Then Exit Do
+
+    Loop
+
+End Sub
+
+
+' ======================================================
+' 十、主文档段落处理
+' ======================================================
+
+Private Sub ApplyMainStoryStyles( _
+    ByVal storyRange As Range, _
+    ByVal mainScope As Range)
+
+    Dim workRange As Range
+    Dim para As Paragraph
+    Dim oldOutlineLevel As WdOutlineLevel
+
+    Set workRange = IntersectRanges( _
+                        storyRange, _
+                        mainScope)
+
+    If workRange Is Nothing Then Exit Sub
+
+    For Each para In workRange.Paragraphs
+
+        If Not para.Range.Information(wdWithInTable) Then
+
+            If Not IsParagraphInSkippedTOC(para) Then
+
+                oldOutlineLevel = para.outlineLevel
+
+                Select Case oldOutlineLevel
+
+                    Case wdOutlineLevel1
+
+                        ApplyParagraphStyleAndClearFormatting _
+                            para, _
+                            STYLE_HEADING1
+
+                    Case wdOutlineLevel2
+
+                        ApplyParagraphStyleAndClearFormatting _
+                            para, _
+                            STYLE_HEADING2
+
+                    Case wdOutlineLevel3
+
+                        ApplyParagraphStyleAndClearFormatting _
+                            para, _
+                            STYLE_HEADING3
+
+                    Case Else
+
+                        ApplyParagraphStyleAndClearFormatting _
+                            para, _
+                            STYLE_BODY
+
+                End Select
+
+            End If
+
+        End If
+
+    Next para
+
+End Sub
+
+
+' ======================================================
+' 十一、脚注和尾注
+' ======================================================
+
+Private Sub ApplyFootnotesWithinScope( _
+    ByVal mainScope As Range)
+
+    Dim fn As Footnote
+    Dim para As Paragraph
+
+    For Each fn In ActiveDocument.Footnotes
+
+        If RangesIntersect(fn.Reference, mainScope) Then
+
+            If Not IsRangeInSkippedTOC(fn.Reference) Then
+
+                For Each para In fn.Range.Paragraphs
+
+                    ApplyParagraphStyleAndClearFormatting _
+                        para, _
+                        STYLE_FOOTNOTE, _
+                        True
+
+                    DisableGridAndAutoRightIndent _
+                        para.Range
+
+                Next para
+
+            End If
+
+        End If
+
+    Next fn
+
+End Sub
+
+
+Private Sub ApplyEndnotesWithinScope( _
+    ByVal mainScope As Range)
+
+    Dim en As Endnote
+    Dim para As Paragraph
+
+    For Each en In ActiveDocument.Endnotes
+
+        If RangesIntersect(en.Reference, mainScope) Then
+
+            If Not IsRangeInSkippedTOC(en.Reference) Then
+
+                For Each para In en.Range.Paragraphs
+
+                    ApplyParagraphStyleAndClearFormatting _
+                        para, _
+                        STYLE_FOOTNOTE, _
+                        True
+
+                    DisableGridAndAutoRightIndent _
+                        para.Range
+
+                Next para
+
+            End If
+
+        End If
+
+    Next en
+
+End Sub
+
+
+' ======================================================
+' 十二、设置样式前清除直接格式
+' ======================================================
+
+Private Sub ApplyParagraphStyleAndClearFormatting( _
+    ByVal para As Paragraph, _
+    ByVal styleName As String, _
+    Optional ByVal forceNoIndent As Boolean = False)
+
+    Dim targetRange As Range
+
+    Set targetRange = para.Range.Duplicate
+
+    targetRange.Font.Reset
+    targetRange.paragraphFormat.Reset
+
+    targetRange.Style = _
+        ActiveDocument.Styles(styleName)
+
+    If forceNoIndent Then
+        ForceNoIndentRange targetRange
+    End If
+
+End Sub
+
+
+Private Sub ApplyStyleToEveryParagraph( _
+    ByVal targetRange As Range, _
+    ByVal styleName As String, _
+    Optional ByVal forceNoIndent As Boolean = False)
+
+    Dim para As Paragraph
+
+    For Each para In targetRange.Paragraphs
+
+        ApplyParagraphStyleAndClearFormatting _
+            para, _
+            styleName, _
+            forceNoIndent
+
+    Next para
+
+End Sub
+
+
+Private Sub SetParagraphFormatNoIndent( _
+    ByVal paragraphFormat As paragraphFormat)
+
+    With paragraphFormat
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 0
+    End With
+
+    ' Word 同时保存“磅值缩进”和“字符缩进”；两种都清零。
+    On Error Resume Next
+    paragraphFormat.CharacterUnitLeftIndent = 0
+    paragraphFormat.CharacterUnitRightIndent = 0
+    paragraphFormat.CharacterUnitFirstLineIndent = 0
+    On Error GoTo 0
+
+End Sub
+
+
+Private Sub SetParagraphFormatTwoCharacterIndent( _
+    ByVal paragraphFormat As paragraphFormat, _
+    ByVal fontSize As Single)
+
+    With paragraphFormat
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = fontSize * 2
+    End With
+
+    ' 同时设置 Word 对话框中的“字符”缩进值。
+    On Error Resume Next
+    paragraphFormat.CharacterUnitLeftIndent = 0
+    paragraphFormat.CharacterUnitRightIndent = 0
+    paragraphFormat.CharacterUnitFirstLineIndent = 2
+    On Error GoTo 0
+
+End Sub
+
+
+Private Sub ForceTwoCharacterIndentRange( _
+    ByVal targetRange As Range, _
+    ByVal fontSize As Single)
+
+    SetParagraphFormatTwoCharacterIndent _
+        targetRange.paragraphFormat, _
+        fontSize
+
+End Sub
+
+
+Private Sub DisableGridAndAutoRightIndent( _
+    ByVal targetRange As Range)
+
+    With targetRange.paragraphFormat
+        .AutoAdjustRightIndent = False
+        .DisableLineHeightGrid = True
+    End With
+
+End Sub
+
+
+Private Sub ForceNoIndentRange( _
+    ByVal targetRange As Range)
+
+    SetParagraphFormatNoIndent _
+        targetRange.paragraphFormat
+
+End Sub
+
+
+' ======================================================
+' 十三、取得主文档刷新范围
+' ======================================================
+
+Private Function GetMainFormatRange( _
+    ByVal doc As Document) As Range
+
+    Dim resultRange As Range
+    Dim startRange As Range
+    Dim endRange As Range
+    Dim secondPageRange As Range
+
+    Dim totalPages As Long
+    Dim startPage As Long
+    Dim endPage As Long
+    Dim endPosition As Long
+
+    If FORMAT_SCOPE_MODE = 1 Or _
+       SKIP_FIRST_PAGE Then
+        doc.Repaginate
+    End If
+
+    totalPages = _
+        doc.ComputeStatistics(wdStatisticPages)
+
+    Select Case FORMAT_SCOPE_MODE
+
+        Case 0
+
+            Set resultRange = _
+                doc.StoryRanges( _
+                    wdMainTextStory).Duplicate
+
+        Case 1
+
+            startPage = FORMAT_START_PAGE
+
+            If startPage < 1 Then
+                startPage = 1
+            End If
+
+            If startPage > totalPages Then
+                Err.Raise vbObjectError + 1100, _
+                          "GetMainFormatRange", _
+                          "起始页超过文档总页数。"
+            End If
+
+            If FORMAT_END_PAGE = 0 Then
+                endPage = totalPages
+            Else
+                endPage = FORMAT_END_PAGE
+            End If
+
+            If endPage > totalPages Then
+                endPage = totalPages
+            End If
+
+            If endPage < startPage Then
+                Err.Raise vbObjectError + 1101, _
+                          "GetMainFormatRange", _
+                          "结束页不能早于起始页。"
+            End If
+
+            Set startRange = doc.GoTo( _
+                                What:=wdGoToPage, _
+                                Which:=wdGoToAbsolute, _
+                                Count:=startPage)
+
+            If endPage < totalPages Then
+
+                Set endRange = doc.GoTo( _
+                                    What:=wdGoToPage, _
+                                    Which:=wdGoToAbsolute, _
+                                    Count:=endPage + 1)
+
+                endPosition = endRange.Start
+
+            Else
+
+                endPosition = _
+                    doc.StoryRanges( _
+                        wdMainTextStory).End
+
+            End If
+
+            Set resultRange = doc.Range( _
+                                    Start:=startRange.Start, _
+                                    End:=endPosition)
+
+        Case 2
+
+            If Selection.Range.StoryType <> _
+               wdMainTextStory Then
+
+                Err.Raise vbObjectError + 1102, _
+                          "GetMainFormatRange", _
+                          "当前选区必须位于正文区域。"
+
+            End If
+
+            If Selection.Range.Start = _
+               Selection.Range.End Then
+
+                Err.Raise vbObjectError + 1103, _
+                          "GetMainFormatRange", _
+                          "当前选区为空，请先选择需要刷新的内容。"
+
+            End If
+
+            Set resultRange = _
+                Selection.Range.Duplicate
+
+        Case Else
+
+            Err.Raise vbObjectError + 1104, _
+                      "GetMainFormatRange", _
+                      "FORMAT_SCOPE_MODE 只能设置为 0、1 或 2。"
+
+    End Select
+
+    If SKIP_FIRST_PAGE Then
+
+        If totalPages < 2 Then
+            Err.Raise vbObjectError + 1105, _
+                      "GetMainFormatRange", _
+                      "文档只有一页，跳过首页后没有可刷新内容。"
+        End If
+
+        Set secondPageRange = doc.GoTo( _
+                                    What:=wdGoToPage, _
+                                    Which:=wdGoToAbsolute, _
+                                    Count:=2)
+
+        If resultRange.End <= _
+           secondPageRange.Start Then
+
+            Err.Raise vbObjectError + 1106, _
+                      "GetMainFormatRange", _
+                      "指定范围全部位于首页，跳过首页后没有可刷新内容。"
+
+        End If
+
+        If resultRange.Start < _
+           secondPageRange.Start Then
+
+            resultRange.Start = _
+                secondPageRange.Start
+
+        End If
+
+    End If
+
+    Set GetMainFormatRange = resultRange
+
+End Function
+
+
+' ======================================================
+' 十四、统一“图/表”题注为同一“图表”序列
+' ======================================================
+
+Private Sub UnifyFigureTableCaptions( _
+    ByVal mainScope As Range)
+
+    Dim paragraphIndex As Long
+    Dim para As Paragraph
+
+    If Not UNIFY_FIGURE_TABLE_CAPTIONS Then Exit Sub
+
+    EnsureUnifiedCaptionLabel
+
+    ' 从后向前修改，避免插入域后影响尚未处理的段落位置。
+    For paragraphIndex = mainScope.Paragraphs.Count To 1 Step -1
+
+        Set para = mainScope.Paragraphs(paragraphIndex)
+
+        If Not para.Range.Information(wdWithInTable) Then
+
+            If Not IsParagraphInSkippedTOC(para) Then
+
+                If IsFigureTableCaptionRange(para.Range) Then
+
+                    NormalizeCaptionParagraph para
+
+                End If
+
+            End If
+
+        End If
+
+    Next paragraphIndex
+
+    UpdateUnifiedCaptionFields mainScope
+
+End Sub
+
+
+Private Sub EnsureUnifiedCaptionLabel()
+
+    Dim captionLabel As captionLabel
+
+    On Error Resume Next
+    Set captionLabel = _
+        Application.CaptionLabels(UNIFIED_CAPTION_LABEL)
+
+    If captionLabel Is Nothing Then
+        Application.CaptionLabels.Add _
+            Name:=UNIFIED_CAPTION_LABEL
+    End If
+    On Error GoTo 0
+
+End Sub
+
+
+Private Sub NormalizeCaptionParagraph( _
+    ByVal para As Paragraph)
+
+    Dim paragraphTextRange As Range
+    Dim prefixRange As Range
+    Dim insertRange As Range
+    Dim seqField As Field
+
+    Dim rawText As String
+    Dim oldPrefixLength As Long
+
+    Set paragraphTextRange = para.Range.Duplicate
+
+    If paragraphTextRange.End > paragraphTextRange.Start Then
+        paragraphTextRange.End = paragraphTextRange.End - 1
+    End If
+
+    Set seqField = _
+        FindSupportedCaptionSequenceField(para.Range)
+
+    If Not seqField Is Nothing Then
+
+        ' Field.Code.Start 位于字段起始符之后；减 1 才是字段本身的起点。
+        ' 不能使用 Field.Result.Start，否则会把整个字段一起覆盖掉。
+        Set prefixRange = ActiveDocument.Range( _
+                              Start:=para.Range.Start, _
+                              End:=seqField.Code.Start - 1)
+
+        prefixRange.Text = UNIFIED_CAPTION_LABEL
+
+        seqField.Code.Text = _
+            " SEQ " & UNIFIED_CAPTION_LABEL & _
+            " \* ARABIC "
+
+    Else
+
+        rawText = paragraphTextRange.Text
+
+        If Not GetCaptionNumberPrefixLength( _
+                   rawText, oldPrefixLength) Then
+            Exit Sub
+        End If
+
+        Set prefixRange = ActiveDocument.Range( _
+                              Start:=paragraphTextRange.Start, _
+                              End:=paragraphTextRange.Start + _
+                                   oldPrefixLength)
+
+        prefixRange.Text = UNIFIED_CAPTION_LABEL
+
+        Set insertRange = ActiveDocument.Range( _
+                              Start:=paragraphTextRange.Start + _
+                                     Len(UNIFIED_CAPTION_LABEL), _
+                              End:=paragraphTextRange.Start + _
+                                   Len(UNIFIED_CAPTION_LABEL))
+
+        ActiveDocument.Fields.Add _
+            Range:=insertRange, _
+            Type:=wdFieldSequence, _
+            Text:=UNIFIED_CAPTION_LABEL & " \* ARABIC", _
+            PreserveFormatting:=False
+
+    End If
+
+    ApplyCaptionStyleToRange para.Range
+
+End Sub
+
+
+Private Sub UpdateUnifiedCaptionFields( _
+    ByVal mainScope As Range)
+
+    Dim fld As Field
+
+    For Each fld In ActiveDocument.Fields
+
+        If IsUnifiedCaptionSequenceField(fld) Then
+
+            If fld.Result.StoryType = wdMainTextStory Then
+
+                If RangesIntersect(fld.Result, mainScope) Then
+                    fld.Update
+                End If
+
+            End If
+
+        End If
+
+    Next fld
+
+End Sub
+
+
+Private Function FindSupportedCaptionSequenceField( _
+    ByVal targetRange As Range) As Field
+
+    Dim fld As Field
+
+    For Each fld In targetRange.Fields
+
+        If IsSupportedCaptionSequenceField(fld) Then
+
+            Set FindSupportedCaptionSequenceField = fld
+            Exit Function
+
+        End If
+
+    Next fld
+
+    Set FindSupportedCaptionSequenceField = Nothing
+
+End Function
+
+
+Private Function IsSupportedCaptionSequenceField( _
+    ByVal fld As Field) As Boolean
+
+    Dim labelText As String
+
+    labelText = GetSequenceLabelFromField(fld)
+
+    IsSupportedCaptionSequenceField = _
+        (labelText = "图") Or _
+        (labelText = "表") Or _
+        (labelText = UNIFIED_CAPTION_LABEL)
+
+End Function
+
+
+Private Function IsUnifiedCaptionSequenceField( _
+    ByVal fld As Field) As Boolean
+
+    IsUnifiedCaptionSequenceField = _
+        (GetSequenceLabelFromField(fld) = _
+         UNIFIED_CAPTION_LABEL)
+
+End Function
+
+
+Private Function GetSequenceLabelFromField( _
+    ByVal fld As Field) As String
+
+    Dim codeText As String
+    Dim remainder As String
+    Dim tokenEnd As Long
+    Dim quoteEnd As Long
+    Dim slashPosition As Long
+    Dim spacePosition As Long
+
+    codeText = fld.Code.Text
+    codeText = Replace(codeText, Chr(13), " ")
+    codeText = Trim$(codeText)
+
+    If UCase$(Left$(codeText, 3)) <> "SEQ" Then
+        GetSequenceLabelFromField = ""
+        Exit Function
+    End If
+
+    remainder = LTrim$(Mid$(codeText, 4))
+
+    If Len(remainder) = 0 Then
+        GetSequenceLabelFromField = ""
+        Exit Function
+    End If
+
+    If Left$(remainder, 1) = Chr(34) Then
+
+        quoteEnd = InStr(2, remainder, Chr(34))
+
+        If quoteEnd > 2 Then
+            GetSequenceLabelFromField = _
+                Mid$(remainder, 2, quoteEnd - 2)
+        Else
+            GetSequenceLabelFromField = ""
+        End If
+
+        Exit Function
+
+    End If
+
+    spacePosition = InStr(1, remainder, " ")
+    slashPosition = InStr(1, remainder, "\")
+
+    tokenEnd = Len(remainder) + 1
+
+    If spacePosition > 0 And _
+       spacePosition < tokenEnd Then
+        tokenEnd = spacePosition
+    End If
+
+    If slashPosition > 0 And _
+       slashPosition < tokenEnd Then
+        tokenEnd = slashPosition
+    End If
+
+    GetSequenceLabelFromField = _
+        Left$(remainder, tokenEnd - 1)
+
+End Function
+
+
+Private Function IsFigureTableCaptionRange( _
+    ByVal targetRange As Range) As Boolean
+
+    Dim seqField As Field
+    Dim textRange As Range
+    Dim rawText As String
+    Dim prefixLength As Long
+
+    Set seqField = _
+        FindSupportedCaptionSequenceField(targetRange)
+
+    If Not seqField Is Nothing Then
+        IsFigureTableCaptionRange = True
+        Exit Function
+    End If
+
+    Set textRange = targetRange.Duplicate
+
+    If textRange.End > textRange.Start Then
+        textRange.End = textRange.End - 1
+    End If
+
+    If textRange.End - textRange.Start > 100 Then
+        textRange.End = textRange.Start + 100
+    End If
+
+    rawText = textRange.Text
+
+    IsFigureTableCaptionRange = _
+        GetCaptionNumberPrefixLength( _
+            rawText, prefixLength)
+
+End Function
+
+
+Private Function GetCaptionNumberPrefixLength( _
+    ByVal rawText As String, _
+    ByRef prefixLength As Long) As Boolean
+
+    Dim currentPosition As Long
+    Dim textLength As Long
+    Dim currentCharacter As String
+    Dim numberStart As Long
+
+    prefixLength = 0
+    textLength = Len(rawText)
+
+    If textLength = 0 Then Exit Function
+
+    currentPosition = 1
+
+    Do While currentPosition <= textLength
+
+        currentCharacter = _
+            Mid$(rawText, currentPosition, 1)
+
+        If IsCaptionLeadingSpace(currentCharacter) Then
+            currentPosition = currentPosition + 1
+        Else
+            Exit Do
+        End If
+
+    Loop
+
+    If Mid$(rawText, currentPosition, 2) = _
+       UNIFIED_CAPTION_LABEL Then
+
+        currentPosition = currentPosition + 2
+
+    ElseIf Mid$(rawText, currentPosition, 1) = "图" Or _
+           Mid$(rawText, currentPosition, 1) = "表" Then
+
+        currentPosition = currentPosition + 1
+
+    Else
+
+        Exit Function
+
+    End If
+
+    Do While currentPosition <= textLength
+
+        currentCharacter = _
+            Mid$(rawText, currentPosition, 1)
+
+        If IsCaptionLeadingSpace(currentCharacter) Then
+            currentPosition = currentPosition + 1
+        Else
+            Exit Do
+        End If
+
+    Loop
+
+    numberStart = currentPosition
+
+    If currentPosition > textLength Then Exit Function
+
+    currentCharacter = _
+        Mid$(rawText, currentPosition, 1)
+
+    If Not IsCaptionPrimaryNumberCharacter( _
+               currentCharacter) Then
+        Exit Function
+    End If
+
+    currentPosition = currentPosition + 1
+
+    Do While currentPosition <= textLength
+
+        currentCharacter = _
+            Mid$(rawText, currentPosition, 1)
+
+        If IsCaptionNumberContinuationCharacter( _
+               currentCharacter) Then
+            currentPosition = currentPosition + 1
+        Else
+            Exit Do
+        End If
+
+    Loop
+
+    If currentPosition <= numberStart Then Exit Function
+
+    prefixLength = currentPosition - 1
+    GetCaptionNumberPrefixLength = True
+
+End Function
+
+
+Private Function IsCaptionLeadingSpace( _
+    ByVal characterValue As String) As Boolean
+
+    IsCaptionLeadingSpace = _
+        (characterValue = " ") Or _
+        (characterValue = vbTab) Or _
+        (characterValue = ChrW(&H3000)) Or _
+        (characterValue = ChrW(160))
+
+End Function
+
+
+Private Function IsCaptionPrimaryNumberCharacter( _
+    ByVal characterValue As String) As Boolean
+
+    IsCaptionPrimaryNumberCharacter = _
+        (characterValue >= "0" And _
+         characterValue <= "9") Or _
+        (InStr(1, "〇零一二三四五六七八九十百千", _
+               characterValue, vbBinaryCompare) > 0)
+
+End Function
+
+
+Private Function IsCaptionNumberContinuationCharacter( _
+    ByVal characterValue As String) As Boolean
+
+    IsCaptionNumberContinuationCharacter = _
+        IsCaptionPrimaryNumberCharacter(characterValue) Or _
+        (characterValue = "-") Or _
+        (characterValue = "－") Or _
+        (characterValue = "—") Or _
+        (characterValue = ".") Or _
+        (characterValue = "．") Or _
+        (characterValue = "/")
+
+End Function
+
+
+Private Sub ApplyCaptionStyleToRange( _
+    ByVal targetRange As Range)
+
+    Dim styleRange As Range
+
+    Set styleRange = targetRange.Duplicate
+
+    styleRange.Font.Reset
+    styleRange.paragraphFormat.Reset
+    styleRange.Style = _
+        ActiveDocument.Styles(STYLE_CAPTION)
+
+    ForceTwoCharacterIndentRange _
+        styleRange, _
+        12
+
+    DisableGridAndAutoRightIndent _
+        styleRange
+
+    SetRangeBeforeSpacing _
+        styleRange, _
+        0
+
+End Sub
+
+
+Private Sub ApplySourceStyleToRange( _
+    ByVal targetRange As Range)
+
+    Dim styleRange As Range
+
+    Set styleRange = targetRange.Duplicate
+
+    styleRange.Font.Reset
+    styleRange.paragraphFormat.Reset
+    styleRange.Style = _
+        ActiveDocument.Styles(STYLE_SOURCE)
+
+    ForceTwoCharacterIndentRange _
+        styleRange, _
+        12
+
+    DisableGridAndAutoRightIndent _
+        styleRange
+
+    SetRangeBeforeSpacing _
+        styleRange, _
+        0
+
+End Sub
+
+
+' ======================================================
+' 十五、表格格式
+' ======================================================
+
+Private Sub FormatTablesComprehensive( _
+    ByVal mainScope As Range)
+
+    Dim tbl As Table
+    Dim tableIndex As Long
+    Dim currentTableStep As String
+    Dim borderType As Variant
+
+    Dim errorNumber As Long
+    Dim errorDescription As String
+    Dim originalErrorSource As String
+
+    On Error GoTo TableError
+
+    For tableIndex = 1 To _
+        ActiveDocument.Tables.Count
+
+        Set tbl = _
+            ActiveDocument.Tables(tableIndex)
+
+        If RangesIntersect(tbl.Range, mainScope) Then
+
+            If Not IsRangeInSkippedTOC(tbl.Range) Then
+
+                currentTableStep = "统一表格字体"
+
+                With tbl.Range.Font
+                    .Reset
+                    .NameFarEast = "仿宋_GB2312"
+                    .NameAscii = "Times New Roman"
+                    .Size = 10.5
+                    .Bold = False
+                    .Color = wdColorBlack
+                End With
+
+                currentTableStep = "统一表格段落格式"
+
+                With tbl.Range.paragraphFormat
+                    .Reset
+                    .Alignment = wdAlignParagraphCenter
+                    .LineSpacingRule = wdLineSpaceSingle
+                    .SpaceBeforeAuto = False
+                    .SpaceAfterAuto = False
+                    .SpaceBefore = 0
+                    .SpaceAfter = 0
+
+                    ' Word 同时保存“磅值段前”和“行单位段前”。
+                    ' 必须显式清零，避免此前 0.5 行残留在单元格段落中。
+                    .LineUnitBefore = 0
+                End With
+
+                ForceNoIndentRange tbl.Range
+
+                currentTableStep = "设置表格整体居中"
+
+                tbl.Rows.Alignment = _
+                    wdAlignRowCenter
+                
+                ' --------------------------------------------------
+                ' 设置全部表格边框：
+                ' 单实线、黑色、0.5磅
+                ' 包括外框及内部横线、竖线
+                ' --------------------------------------------------
+                currentTableStep = "设置表格边框"
+                
+                For Each borderType In Array( _
+                        wdBorderTop, _
+                        wdBorderBottom, _
+                        wdBorderLeft, _
+                        wdBorderRight, _
+                        wdBorderHorizontal, _
+                        wdBorderVertical)
+                
+                    With tbl.Borders(borderType)
+                        .LineStyle = wdLineStyleSingle
+                        .Color = wdColorBlack
+                        .LineWidth = wdLineWidth050pt
+                    End With
+                
+                Next borderType
+                
+                currentTableStep = _
+                    "设置单元格垂直居中"
+
+                tbl.Range.Cells.VerticalAlignment = _
+                    wdCellAlignVerticalCenter
+
+                currentTableStep = _
+                    "设置表格首行加粗"
+
+                If tbl.Rows.Count >= 1 Then
+                    tbl.Rows(1).Range.Font.Bold = True
+                End If
+
+                If tbl.NestingLevel = 1 Then
+
+                    currentTableStep = _
+                        "将表格题注移至表格上方"
+
+                    EnsureCaptionAboveVisual _
+                        tbl.Range.Start, _
+                        tbl.Range.End, _
+                        mainScope
+
+                    currentTableStep = _
+                        "处理表格后的资料来源和间距"
+
+                    FormatAfterVisualObject _
+                        tbl.Range.End, _
+                        mainScope
+
+                End If
+
+            End If
+
+        End If
+
+    Next tableIndex
+
+    Exit Sub
+
+TableError:
+
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+    originalErrorSource = Err.Source
+
+    Err.Raise _
+        Number:=errorNumber, _
+        Source:="FormatTablesComprehensive｜第 " & _
+                tableIndex & " 个表格｜" & _
+                currentTableStep & "｜底层来源：" & _
+                originalErrorSource, _
+        Description:=errorDescription
+
+End Sub
+
+
+' ======================================================
+' 十六、表格内部段前间距兜底清理
+' ======================================================
+
+Private Sub ClearTableInternalBeforeSpacing( _
+    ByVal mainScope As Range)
+
+    Dim tbl As Table
+
+    For Each tbl In ActiveDocument.Tables
+
+        If RangesIntersect(tbl.Range, mainScope) Then
+
+            If Not IsRangeInSkippedTOC(tbl.Range) Then
+
+                With tbl.Range.paragraphFormat
+                    .SpaceBeforeAuto = False
+                    .SpaceBefore = 0
+                    .LineUnitBefore = 0
+                End With
+
+            End If
+
+        End If
+
+    Next tbl
+
+End Sub
+
+
+' ======================================================
+' 十七、图片、图形和嵌入式图表格式
+' ======================================================
+
+Private Sub FormatFiguresComprehensive( _
+    ByVal mainScope As Range)
+
+    Dim inlineFigure As InlineShape
+    Dim floatingFigure As Shape
+    Dim figureParagraphRange As Range
+    Dim processedParagraphs As Object
+
+    Dim figureIndex As Long
+    Dim currentFigureStep As String
+    Dim paragraphKey As String
+
+    Dim errorNumber As Long
+    Dim errorDescription As String
+    Dim originalErrorSource As String
+
+    If Not FORMAT_FIGURES Then Exit Sub
+
+    Set processedParagraphs = _
+        CreateObject("Scripting.Dictionary")
+
+    On Error GoTo FigureError
+
+    For Each inlineFigure In ActiveDocument.InlineShapes
+
+        If IsSupportedInlineFigure(inlineFigure) Then
+
+            If inlineFigure.Range.StoryType = _
+               wdMainTextStory Then
+
+                If RangesIntersect( _
+                        inlineFigure.Range, _
+                        mainScope) Then
+
+                    If Not inlineFigure.Range.Information( _
+                               wdWithInTable) Then
+
+                        If Not IsRangeInSkippedTOC( _
+                                   inlineFigure.Range) Then
+
+                            figureIndex = figureIndex + 1
+                            currentFigureStep = _
+                                "格式化嵌入式图片段落"
+
+                            Set figureParagraphRange = _
+                                inlineFigure.Range.Paragraphs(1).Range.Duplicate
+
+                            paragraphKey = _
+                                CStr(figureParagraphRange.Start) & _
+                                ":" & _
+                                CStr(figureParagraphRange.End)
+
+                            If Not processedParagraphs.Exists( _
+                                       paragraphKey) Then
+
+                                FormatFigureParagraph _
+                                    figureParagraphRange
+
+                                processedParagraphs.Add _
+                                    paragraphKey, _
+                                    True
+
+                                currentFigureStep = _
+                                    "将图片题注移至图片上方"
+
+                                EnsureCaptionAboveVisual _
+                                    figureParagraphRange.Start, _
+                                    figureParagraphRange.End, _
+                                    mainScope
+
+                                ' 移动题注后重新取得图片段落位置。
+                                Set figureParagraphRange = _
+                                    inlineFigure.Range.Paragraphs(1).Range.Duplicate
+
+                                currentFigureStep = _
+                                    "处理图片后的资料来源和间距"
+
+                                FormatAfterVisualObject _
+                                    figureParagraphRange.End, _
+                                    mainScope
+
+                            End If
+
+                        End If
+
+                    End If
+
+                End If
+
+            End If
+
+        End If
+
+    Next inlineFigure
+
+    For Each floatingFigure In ActiveDocument.Shapes
+
+        If IsSupportedFloatingFigure(floatingFigure) Then
+
+            If floatingFigure.Anchor.StoryType = _
+               wdMainTextStory Then
+
+                If RangesIntersect( _
+                        floatingFigure.Anchor, _
+                        mainScope) Then
+
+                    If Not floatingFigure.Anchor.Information( _
+                               wdWithInTable) Then
+
+                        If Not IsRangeInSkippedTOC( _
+                                   floatingFigure.Anchor) Then
+
+                            figureIndex = figureIndex + 1
+                            currentFigureStep = _
+                                "水平居中浮动图片"
+
+                            If CENTER_FLOATING_FIGURES Then
+                                CenterFloatingFigure floatingFigure
+                            End If
+
+                            Set figureParagraphRange = _
+                                floatingFigure.Anchor.Paragraphs(1).Range.Duplicate
+
+                            paragraphKey = _
+                                CStr(figureParagraphRange.Start) & _
+                                ":" & _
+                                CStr(figureParagraphRange.End)
+
+                            If Not processedParagraphs.Exists( _
+                                       paragraphKey) Then
+
+                                ' 浮动图若锚点段落为空，统一该段落格式；
+                                ' 若锚点段落有正文，则只居中图片，不改正文段落。
+                                If Not RangeHasVisibleText( _
+                                           figureParagraphRange) Then
+
+                                    currentFigureStep = _
+                                        "格式化浮动图片锚点段落"
+
+                                    FormatFigureParagraph _
+                                        figureParagraphRange
+
+                                End If
+
+                                processedParagraphs.Add _
+                                    paragraphKey, _
+                                    True
+
+                                currentFigureStep = _
+                                    "将图片题注移至图片上方"
+
+                                EnsureCaptionAboveVisual _
+                                    figureParagraphRange.Start, _
+                                    figureParagraphRange.End, _
+                                    mainScope
+
+                                ' 移动题注后重新取得锚点段落位置。
+                                Set figureParagraphRange = _
+                                    floatingFigure.Anchor.Paragraphs(1).Range.Duplicate
+
+                                currentFigureStep = _
+                                    "处理浮动图片后的资料来源和间距"
+
+                                FormatAfterFloatingVisualObject _
+                                    floatingFigure, _
+                                    mainScope
+
+                            End If
+
+                        End If
+
+                    End If
+
+                End If
+
+            End If
+
+        End If
+
+    Next floatingFigure
+
+    Exit Sub
+
+FigureError:
+
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+    originalErrorSource = Err.Source
+
+    Err.Raise _
+        Number:=errorNumber, _
+        Source:="FormatFiguresComprehensive｜第 " & _
+                figureIndex & " 个图片对象｜" & _
+                currentFigureStep & "｜底层来源：" & _
+                originalErrorSource, _
+        Description:=errorDescription
+
+End Sub
+
+
+Private Function IsSupportedInlineFigure( _
+    ByVal inlineFigure As InlineShape) As Boolean
+
+    ' 使用数值是为了兼容不同 Office 版本的枚举名称：
+    ' 1/2 OLE，3/4 图片，12 图表，13 图示，14 画布，
+    ' 15 SmartArt，17/18 三维模型。
+    Select Case CLng(inlineFigure.Type)
+
+        Case 1, 2, 3, 4, 12, 13, 14, 15, 17, 18
+            IsSupportedInlineFigure = True
+
+        Case Else
+            IsSupportedInlineFigure = False
+
+    End Select
+
+End Function
+
+
+Private Function IsSupportedFloatingFigure( _
+    ByVal floatingFigure As Shape) As Boolean
+
+    ' MsoShapeType 数值：
+    ' 3 图表，6 组合，7/10 OLE，11/13 图片，21 图示，
+    ' 24 SmartArt，28/29 SVG，30/31 三维模型。
+    Select Case CLng(floatingFigure.Type)
+
+        Case 3, 6, 7, 10, 11, 13, 21, 24, 28, 29, 30, 31
+            IsSupportedFloatingFigure = True
+
+        Case Else
+            IsSupportedFloatingFigure = False
+
+    End Select
+
+End Function
+
+
+Private Sub CenterFloatingFigure( _
+    ByVal floatingFigure As Shape)
+
+    ' 只修改水平位置，不修改环绕方式、尺寸和纵向位置。
+    On Error Resume Next
+    floatingFigure.RelativeHorizontalPosition = _
+        wdRelativeHorizontalPositionMargin
+    floatingFigure.Left = wdShapeCenter
+    On Error GoTo 0
+
+End Sub
+
+
+Private Sub FormatFigureParagraph( _
+    ByVal figureParagraphRange As Range)
+
+    With figureParagraphRange
+        .paragraphFormat.Reset
+        .Style = ActiveDocument.Styles(STYLE_FIGURE)
+    End With
+
+    ForceNoIndentRange figureParagraphRange
+
+    ' 防止前一个图表设置的 0.5 行段前残留到本图片段落。
+    SetRangeBeforeSpacing _
+        figureParagraphRange, _
+        0
+
+End Sub
+
+
+Private Function RangeHasVisibleText( _
+    ByVal targetRange As Range) As Boolean
+
+    Dim textValue As String
+
+    textValue = targetRange.Text
+
+    textValue = Replace(textValue, Chr(1), "")
+    textValue = Replace(textValue, Chr(13), "")
+    textValue = Replace(textValue, Chr(7), "")
+    textValue = Replace(textValue, Chr(11), "")
+    textValue = Replace(textValue, Chr(12), "")
+    textValue = Replace(textValue, Chr(14), "")
+    textValue = Replace(textValue, Chr(19), "")
+    textValue = Replace(textValue, Chr(20), "")
+    textValue = Replace(textValue, Chr(21), "")
+    textValue = Replace(textValue, vbTab, "")
+    textValue = Replace(textValue, " ", "")
+    textValue = Replace(textValue, ChrW(&H3000), "")
+    textValue = Replace(textValue, ChrW(160), "")
+
+    RangeHasVisibleText = (Len(textValue) > 0)
+
+End Function
+
+
+' ======================================================
+' 十八、图表题注位置、资料来源和半行间距
+' ======================================================
+
+Private Sub EnsureCaptionAboveVisual( _
+    ByVal visualStart As Long, _
+    ByVal visualEnd As Long, _
+    ByVal mainScope As Range)
+
+    Dim beforeStart As Long
+    Dim beforeEnd As Long
+    Dim afterStart As Long
+    Dim afterEnd As Long
+
+    Dim beforeRange As Range
+    Dim afterRange As Range
+
+    ' --------------------------------------------------
+    ' 1. 题注已经位于图表上方：只统一格式
+    ' --------------------------------------------------
+    If GetParagraphBoundsBeforePosition( _
+            ActiveDocument, _
+            visualStart, _
+            beforeStart, _
+            beforeEnd) Then
+
+        Set beforeRange = ActiveDocument.Range( _
+                              Start:=beforeStart, _
+                              End:=beforeEnd)
+
+        If Not beforeRange.Information(wdWithInTable) Then
+
+            If RangesIntersect(beforeRange, mainScope) Then
+
+                If IsFigureTableCaptionRange(beforeRange) Then
+
+                    ApplyCaptionStyleToRange beforeRange
+                    Exit Sub
+
+                End If
+
+            End If
+
+        End If
+
+    End If
+
+    ' --------------------------------------------------
+    ' 2. 题注位于图表下方：移动到图表上方
+    ' --------------------------------------------------
+    If Not GetParagraphBoundsAtPosition( _
+               ActiveDocument, _
+               visualEnd, _
+               afterStart, _
+               afterEnd) Then
+        Exit Sub
+    End If
+
+    Set afterRange = ActiveDocument.Range( _
+                         Start:=afterStart, _
+                         End:=afterEnd)
+
+    If afterRange.Information(wdWithInTable) Then
+        Exit Sub
+    End If
+
+    If Not RangesIntersect(afterRange, mainScope) Then
+        Exit Sub
+    End If
+
+    If IsFigureTableCaptionRange(afterRange) Then
+
+        ApplyCaptionStyleToRange afterRange
+
+        MoveFormattedParagraphBeforePosition _
+            afterRange, _
+            visualStart
+
+    End If
+
+End Sub
+
+
+Private Sub MoveFormattedParagraphBeforePosition( _
+    ByVal sourceParagraphRange As Range, _
+    ByVal destinationPosition As Long)
+
+    Dim sourceStart As Long
+    Dim sourceEnd As Long
+    Dim sourceLength As Long
+
+    Dim destinationRange As Range
+    Dim insertedRange As Range
+    Dim deleteRange As Range
+
+    sourceStart = sourceParagraphRange.Start
+    sourceEnd = sourceParagraphRange.End
+    sourceLength = sourceEnd - sourceStart
+
+    If sourceLength <= 0 Then Exit Sub
+
+    Set destinationRange = ActiveDocument.Range( _
+                               Start:=destinationPosition, _
+                               End:=destinationPosition)
+
+    destinationRange.FormattedText = _
+        sourceParagraphRange.FormattedText
+
+    ' 插入发生在原题注之前时，原题注整体向后移动。
+    If destinationPosition <= sourceStart Then
+        sourceStart = sourceStart + sourceLength
+        sourceEnd = sourceEnd + sourceLength
+    End If
+
+    Set deleteRange = ActiveDocument.Range( _
+                          Start:=sourceStart, _
+                          End:=sourceEnd)
+
+    deleteRange.Delete
+
+    Set insertedRange = ActiveDocument.Range( _
+                            Start:=destinationPosition, _
+                            End:=destinationPosition + _
+                                 sourceLength)
+
+    ApplyCaptionStyleToRange insertedRange
+
+End Sub
+
+
+Private Function GetParagraphBoundsBeforePosition( _
+    ByVal doc As Document, _
+    ByVal endPosition As Long, _
+    ByRef paragraphStart As Long, _
+    ByRef paragraphEnd As Long) As Boolean
+
+    Dim endMarkRange As Range
+    Dim startMarkRange As Range
+    Dim documentStart As Long
+
+    documentStart = doc.Content.Start
+
+    If endPosition <= documentStart Then
+        GetParagraphBoundsBeforePosition = False
+        Exit Function
+    End If
+
+    Set endMarkRange = doc.Range( _
+                           Start:=documentStart, _
+                           End:=endPosition)
+
+    With endMarkRange.Find
+        .ClearFormatting
+        .Text = "^p"
+        .Forward = False
+        .Wrap = wdFindStop
+        .Format = False
+        .MatchWildcards = False
+    End With
+
+    If Not endMarkRange.Find.Execute Then
+        GetParagraphBoundsBeforePosition = False
+        Exit Function
+    End If
+
+    paragraphEnd = endMarkRange.End
+
+    Set startMarkRange = doc.Range( _
+                             Start:=documentStart, _
+                             End:=endMarkRange.Start)
+
+    With startMarkRange.Find
+        .ClearFormatting
+        .Text = "^p"
+        .Forward = False
+        .Wrap = wdFindStop
+        .Format = False
+        .MatchWildcards = False
+    End With
+
+    If startMarkRange.Find.Execute Then
+        paragraphStart = startMarkRange.End
+    Else
+        paragraphStart = documentStart
+    End If
+
+    GetParagraphBoundsBeforePosition = _
+        (paragraphEnd > paragraphStart)
+
+End Function
+
+
+Private Sub FormatAfterFloatingVisualObject( _
+    ByVal floatingFigure As Shape, _
+    ByVal mainScope As Range)
+
+    Dim anchorRange As Range
+    Dim beforeRange As Range
+    Dim afterRange As Range
+
+    Dim beforeStart As Long
+    Dim beforeEnd As Long
+    Dim afterStart As Long
+    Dim afterEnd As Long
+
+    Set anchorRange = _
+        floatingFigure.Anchor.Paragraphs(1).Range.Duplicate
+
+    ' --------------------------------------------------
+    ' 情形一：浮动图锚点就在“资料来源”段落中
+    ' --------------------------------------------------
+    If RangesIntersect(anchorRange, mainScope) Then
+
+        If Not IsVisualOrTableBoundaryRange(anchorRange) Then
+
+            If IsSourceRange(anchorRange) Then
+
+                ApplySourceStyleToRange anchorRange
+
+                ApplyHalfLineToParagraphAfterPosition _
+                    anchorRange.End, _
+                    mainScope
+
+                Exit Sub
+
+            End If
+
+        End If
+
+    End If
+
+    ' --------------------------------------------------
+    ' 情形二：资料来源位于锚点段落之前
+    '
+    ' 常见于浮动图片的锚点被 Word 自动放在后续正文段落中。
+    ' 此时普通正文就是 anchorRange 本身，应设置段前 0.5 行。
+    ' --------------------------------------------------
+    If GetParagraphBoundsBeforePosition( _
+            ActiveDocument, _
+            anchorRange.Start, _
+            beforeStart, _
+            beforeEnd) Then
+
+        Set beforeRange = ActiveDocument.Range( _
+                              Start:=beforeStart, _
+                              End:=beforeEnd)
+
+        If RangesIntersect(beforeRange, mainScope) Then
+
+            If Not IsVisualOrTableBoundaryRange(beforeRange) Then
+
+                If IsSourceRange(beforeRange) Then
+
+                    ApplySourceStyleToRange beforeRange
+
+                    If IsEligibleFollowingTextParagraph( _
+                            anchorRange) Then
+
+                        SetRangeBeforeSpacing _
+                            anchorRange, _
+                            0.5
+
+                    Else
+
+                        ApplyHalfLineToParagraphAfterPosition _
+                            beforeRange.End, _
+                            mainScope
+
+                    End If
+
+                    Exit Sub
+
+                End If
+
+            End If
+
+        End If
+
+    End If
+
+    ' --------------------------------------------------
+    ' 情形三：资料来源位于锚点段落之后
+    ' --------------------------------------------------
+    If GetParagraphBoundsAtPosition( _
+            ActiveDocument, _
+            anchorRange.End, _
+            afterStart, _
+            afterEnd) Then
+
+        Set afterRange = ActiveDocument.Range( _
+                             Start:=afterStart, _
+                             End:=afterEnd)
+
+        If RangesIntersect(afterRange, mainScope) Then
+
+            If Not IsVisualOrTableBoundaryRange(afterRange) Then
+
+                If IsSourceRange(afterRange) Then
+
+                    ApplySourceStyleToRange afterRange
+
+                    ApplyHalfLineToParagraphAfterPosition _
+                        afterRange.End, _
+                        mainScope
+
+                    Exit Sub
+
+                End If
+
+            End If
+
+        End If
+
+    End If
+
+    ' --------------------------------------------------
+    ' 没有资料来源时，沿用原通用逻辑。
+    ' --------------------------------------------------
+    FormatAfterVisualObject _
+        anchorRange.End, _
+        mainScope
+
+End Sub
+
+
+Private Sub ApplyHalfLineToParagraphAfterPosition( _
+    ByVal startPosition As Long, _
+    ByVal mainScope As Range)
+
+    Dim searchPosition As Long
+    Dim paraStart As Long
+    Dim paraEnd As Long
+    Dim targetRange As Range
+    Dim loopGuard As Long
+
+    searchPosition = startPosition
+
+    Do While searchPosition < _
+             ActiveDocument.Content.End
+
+        loopGuard = loopGuard + 1
+
+        ' 防止异常段落结构导致死循环。
+        If loopGuard > 100 Then Exit Do
+
+        If Not GetParagraphBoundsAtPosition( _
+                   ActiveDocument, _
+                   searchPosition, _
+                   paraStart, _
+                   paraEnd) Then
+            Exit Do
+        End If
+
+        ' 必须确保每轮都向后推进。
+        If paraEnd <= searchPosition Then
+            Exit Do
+        End If
+
+        Set targetRange = ActiveDocument.Range( _
+                              Start:=paraStart, _
+                              End:=paraEnd)
+
+        If Not RangesIntersect( _
+                   targetRange, _
+                   mainScope) Then
+            Exit Do
+        End If
+
+        ' 若先遇到下一张表或嵌入式图，停止。
+        If IsVisualOrTableBoundaryRange( _
+                targetRange) Then
+            Exit Do
+        End If
+
+        ' 若先遇到下一条题注或另一条资料来源，停止，
+        ' 避免把 0.5 行跨对象传递到更远的正文。
+        If IsFigureTableCaptionRange( _
+                targetRange) Then
+            Exit Do
+        End If
+
+        If IsSourceRange(targetRange) Then
+            Exit Do
+        End If
+
+        ' 第一段普通可见正文获得段前 0.5 行。
+        If RangeHasVisibleText(targetRange) Then
+
+            SetRangeBeforeSpacing _
+                targetRange, _
+                0.5
+
+            Exit Do
+
+        End If
+
+        ' 当前是空段落、纯分页符段或其他不可见段落：
+        ' 不在它上面设置 0.5 行，继续向后查找。
+        searchPosition = paraEnd
+
+    Loop
+
+End Sub
+
+
+Private Sub FormatAfterVisualObject( _
+    ByVal startPosition As Long, _
+    ByVal mainScope As Range)
+
+    Dim currentParaStart As Long
+    Dim currentParaEnd As Long
+    Dim currentParaRange As Range
+
+    If Not GetParagraphBoundsAtPosition( _
+               ActiveDocument, _
+               startPosition, _
+               currentParaStart, _
+               currentParaEnd) Then
+        Exit Sub
+    End If
+
+    Set currentParaRange = ActiveDocument.Range( _
+                               Start:=currentParaStart, _
+                               End:=currentParaEnd)
+
+    If Not RangesIntersect( _
+               currentParaRange, _
+               mainScope) Then
+        Exit Sub
+    End If
+
+    ' 先拦截跨入下一张表、下一张图片或下一条题注的范围。
+    ' 这类对象不是普通正文段落，不能设置段前 0.5 行。
+    If IsVisualOrTableBoundaryRange( _
+            currentParaRange) Then
+        Exit Sub
+    End If
+
+    ' 图表后若紧跟资料来源，资料来源本身段前为 0；
+    ' 仅当资料来源后的下一段是普通可见正文时，
+    ' 才给该正文设置段前 0.5 行。
+    If IsSourceRange(currentParaRange) Then
+
+        ApplySourceStyleToRange currentParaRange
+
+        ' 资料来源后可能夹有一个或多个空段落。
+        ' 向后扫描，直到遇到第一段普通可见正文；
+        ' 若先遇到下一张图、下一张表、题注或另一条来源，则停止。
+        ApplyHalfLineToParagraphAfterPosition _
+            currentParaEnd, _
+            mainScope
+
+    Else
+
+        ' 无资料来源时，也只给普通可见正文设置段前 0.5 行。
+        ' 下一对象若是表格、图片、题注或空段落，则不处理。
+        If IsEligibleFollowingTextParagraph( _
+                currentParaRange) Then
+
+            SetRangeBeforeSpacing _
+                currentParaRange, _
+                0.5
+
+        End If
+
+    End If
+
+End Sub
+
+
+Private Function IsEligibleFollowingTextParagraph( _
+    ByVal targetRange As Range) As Boolean
+
+    If targetRange Is Nothing Then Exit Function
+
+    If targetRange.StoryType <> _
+       wdMainTextStory Then
+        Exit Function
+    End If
+
+    If IsVisualOrTableBoundaryRange( _
+            targetRange) Then
+        Exit Function
+    End If
+
+    If IsFigureTableCaptionRange( _
+            targetRange) Then
+        Exit Function
+    End If
+
+    If IsSourceRange(targetRange) Then
+        Exit Function
+    End If
+
+    ' 空段落、纯分页符或仅含对象标记的段落不承担 0.5 行间距。
+    If Not RangeHasVisibleText( _
+               targetRange) Then
+        Exit Function
+    End If
+
+    IsEligibleFollowingTextParagraph = True
+
+End Function
+
+
+Private Function IsVisualOrTableBoundaryRange( _
+    ByVal targetRange As Range) As Boolean
+
+    Dim tableCount As Long
+    Dim inlineCount As Long
+
+    If targetRange Is Nothing Then Exit Function
+
+    ' Range 可能从表格外起点延伸进下一张表。
+    ' 此时 wdWithInTable 未必可靠，所以同时检查 Tables.Count。
+    On Error Resume Next
+
+    tableCount = targetRange.Tables.Count
+
+    If targetRange.Information( _
+           wdWithInTable) = True Then
+        tableCount = tableCount + 1
+    End If
+
+    inlineCount = targetRange.InlineShapes.Count
+
+    On Error GoTo 0
+
+    If tableCount > 0 Then
+        IsVisualOrTableBoundaryRange = True
+        Exit Function
+    End If
+
+    If inlineCount > 0 Then
+        IsVisualOrTableBoundaryRange = True
+        Exit Function
+    End If
+
+    ' 不再仅凭浮动对象锚点判定为“图形段落”。
+    ' Word 的浮动图锚点可能落在资料来源或后续正文段落中；
+    ' 若把锚点视为硬边界，会误阻止普通正文设置段前 0.5 行。
+
+End Function
+
+
+Private Function GetParagraphBoundsAtPosition( _
+    ByVal doc As Document, _
+    ByVal startPosition As Long, _
+    ByRef paragraphStart As Long, _
+    ByRef paragraphEnd As Long) As Boolean
+
+    Dim searchRange As Range
+    Dim documentEnd As Long
+
+    Dim errorNumber As Long
+    Dim errorDescription As String
+
+    On Error GoTo ErrorHandler
+
+    documentEnd = doc.Content.End
+
+    If startPosition < 0 Then
+        startPosition = 0
+    End If
+
+    If startPosition >= documentEnd Then
+        GetParagraphBoundsAtPosition = False
+        Exit Function
+    End If
+
+    paragraphStart = startPosition
+
+    Set searchRange = doc.Range( _
+                            Start:=startPosition, _
+                            End:=documentEnd)
+
+    With searchRange.Find
+        .ClearFormatting
+        .Replacement.ClearFormatting
+        .Text = "^p"
+        .Replacement.Text = ""
+        .Forward = True
+        .Wrap = wdFindStop
+        .Format = False
+        .MatchCase = False
+        .MatchWholeWord = False
+        .MatchWildcards = False
+        .MatchSoundsLike = False
+        .MatchAllWordForms = False
+    End With
+
+    If searchRange.Find.Execute Then
+        paragraphEnd = searchRange.End
+    Else
+        paragraphEnd = documentEnd
+    End If
+
+    GetParagraphBoundsAtPosition = _
+        (paragraphEnd > paragraphStart)
+
+    Exit Function
+
+ErrorHandler:
+
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+
+    Err.Raise _
+        Number:=errorNumber, _
+        Source:="GetParagraphBoundsAtPosition", _
+        Description:=errorDescription
+
+End Function
+
+
+Private Function IsSourceRange( _
+    ByVal sourceRange As Range) As Boolean
+
+    Dim probeRange As Range
+    Dim textValue As String
+    Dim probeEnd As Long
+
+    Dim errorNumber As Long
+    Dim errorDescription As String
+
+    On Error GoTo ErrorHandler
+
+    Set probeRange = sourceRange.Duplicate
+
+    probeEnd = probeRange.Start + 50
+
+    If probeEnd < probeRange.End Then
+        probeRange.End = probeEnd
+    End If
+
+    textValue = probeRange.Text
+
+    textValue = Replace(textValue, Chr(13), "")
+    textValue = Replace(textValue, Chr(7), "")
+    textValue = Replace(textValue, Chr(11), "")
+    textValue = Replace(textValue, vbTab, "")
+    textValue = Replace(textValue, " ", "")
+    textValue = Replace(textValue, ChrW(&H3000), "")
+    textValue = Replace(textValue, ChrW(160), "")
+    textValue = Trim$(textValue)
+
+    IsSourceRange = _
+        (Left$(textValue, 4) = "资料来源") Or _
+        (Left$(textValue, 4) = "数据来源") Or _
+        (Left$(textValue, 4) = "图表来源") Or _
+        (Left$(textValue, 2) = "来源") Or _
+        (LCase$(Left$(textValue, 6)) = "source")
+
+    Exit Function
+
+ErrorHandler:
+
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+
+    Err.Raise _
+        Number:=errorNumber, _
+        Source:="IsSourceRange", _
+        Description:=errorDescription
+
+End Function
+
+
+Private Sub SetRangeBeforeSpacing( _
+    ByVal targetRange As Range, _
+    ByVal lineUnits As Single)
+
+    Dim errorNumber As Long
+    Dim errorDescription As String
+
+    On Error GoTo ErrorHandler
+
+    With targetRange.paragraphFormat
+        .SpaceBeforeAuto = False
+        .SpaceBefore = 0
+        .LineUnitBefore = lineUnits
+    End With
+
+    Exit Sub
+
+ErrorHandler:
+
+    errorNumber = Err.Number
+    errorDescription = Err.Description
+
+    Err.Raise _
+        Number:=errorNumber, _
+        Source:="SetRangeBeforeSpacing", _
+        Description:=errorDescription
+
+End Sub
+
+
+' ======================================================
+' 十九、目录识别
+' ======================================================
+
+Private Function IsParagraphInSkippedTOC( _
+    ByVal para As Paragraph) As Boolean
+
+    If Not SKIP_TABLES_OF_CONTENTS Then
+        IsParagraphInSkippedTOC = False
+        Exit Function
+    End If
+
+    IsParagraphInSkippedTOC = _
+        IsRangeInSkippedTOC(para.Range)
+
+End Function
+
+
+Private Function IsRangeInSkippedTOC( _
+    ByVal targetRange As Range) As Boolean
+
+    Dim toc As TableOfContents
+
+    If Not SKIP_TABLES_OF_CONTENTS Then
+        IsRangeInSkippedTOC = False
+        Exit Function
+    End If
+
+    For Each toc In _
+        ActiveDocument.TablesOfContents
+
+        If RangesIntersect( _
+                targetRange, _
+                toc.Range) Then
+
+            IsRangeInSkippedTOC = True
+            Exit Function
+
+        End If
+
+    Next toc
+
+    IsRangeInSkippedTOC = False
+
+End Function
+
+
+' ======================================================
+' 二十、范围辅助函数
+' ======================================================
+
+Private Function RangesIntersect( _
+    ByVal rangeA As Range, _
+    ByVal rangeB As Range) As Boolean
+
+    If rangeA Is Nothing Or _
+       rangeB Is Nothing Then
+
+        RangesIntersect = False
+        Exit Function
+
+    End If
+
+    If rangeA.StoryType <> _
+       rangeB.StoryType Then
+
+        RangesIntersect = False
+        Exit Function
+
+    End If
+
+    RangesIntersect = _
+        (rangeA.Start < rangeB.End) And _
+        (rangeA.End > rangeB.Start)
+
+End Function
+
+
+Private Function IntersectRanges( _
+    ByVal rangeA As Range, _
+    ByVal rangeB As Range) As Range
+
+    Dim resultRange As Range
+    Dim newStart As Long
+    Dim newEnd As Long
+
+    If Not RangesIntersect( _
+               rangeA, _
+               rangeB) Then
+
+        Set IntersectRanges = Nothing
+        Exit Function
+
+    End If
+
+    If rangeA.Start > rangeB.Start Then
+        newStart = rangeA.Start
+    Else
+        newStart = rangeB.Start
+    End If
+
+    If rangeA.End < rangeB.End Then
+        newEnd = rangeA.End
+    Else
+        newEnd = rangeB.End
+    End If
+
+    Set resultRange = rangeA.Duplicate
+
+    resultRange.SetRange _
+        Start:=newStart, _
+        End:=newEnd
+
+    Set IntersectRanges = resultRange
+
+End Function
+
+
+' ======================================================
+' 二十一、创建或取得自定义样式
+' ======================================================
+
+Private Function EnsureParagraphStyle( _
+    ByVal styleName As String, _
+    ByVal baseStyle As Style) As Style
+
+    Dim st As Style
+
+    On Error Resume Next
+    Set st = ActiveDocument.Styles(styleName)
+    On Error GoTo 0
+
+    If st Is Nothing Then
+
+        Set st = ActiveDocument.Styles.Add( _
+                    Name:=styleName, _
+                    Type:=wdStyleTypeParagraph)
+
+        st.baseStyle = baseStyle.NameLocal
+
+    End If
+
+    st.AutomaticallyUpdate = False
+
+    Set EnsureParagraphStyle = st
+
+End Function

@@ -1,0 +1,2062 @@
+/*
+ * V12_FIXED_INDEX_SCAN: true
+ * WPS 文字 JS 宏：全文格式统一 V12（段落索引扫描修复版）
+ *
+ * 入口：main()
+ *
+ * 本版重点：
+ * 1. 表格中不应用段落样式，不执行 Font.Reset/ParagraphFormat.Reset；
+ * 2. 只直接设置字体、对齐、行距、段前段后和缩进数值；
+ * 3. 关闭题注搬移、题注文本替换、SEQ 字段插入及范围删除；
+ * 4. 正文刷新时按真实表格范围跳过所有表格内段落；
+ * 5. 运行前后校验表格数量、单元格数量及单元格文字；
+ * 6. 表格和图片共用“资料来源后向后扫描”逻辑；
+ * 7. 跳过空段、分页符段和无可见文字段，遇到下一图/表/题注/来源即停止；
+ * 8. 修复 WPS 在图片段落 End 边界仍返回图片原段，导致图后扫描立即停止的问题；
+ * 9. 新增独立的“全局资料来源后扫描”，不再依赖 Document.InlineShapes 是否能正确枚举图片；
+ * 10. 该版本以“绝不改变文档内容和表格结构”为最高优先级。
+ */
+
+// WPS 宏编辑器要求：函数外仅声明，不赋值。
+var G_CFG;
+var G_STYLE;
+var G_W;
+
+function InitializeGlobals() {
+    if (G_CFG && G_STYLE && G_W) return;
+
+    G_CFG = {};
+    G_CFG.FORMAT_SCOPE_MODE = 0;               // 0=全文；1=按物理页码；2=当前选区
+    G_CFG.FORMAT_START_PAGE = 1;
+    G_CFG.FORMAT_END_PAGE = 0;                 // 0=直到文档末尾
+    G_CFG.SKIP_FIRST_PAGE = true;
+    G_CFG.SKIP_TABLES_OF_CONTENTS = true;
+    G_CFG.FORMAT_FIRST_PAGE_HEADER_FOOTER = false;
+    G_CFG.FORMAT_TEXT_FRAMES_AS_BODY = false;
+    G_CFG.FORMAT_FIGURES = true;
+    G_CFG.CENTER_FLOATING_FIGURES = true;
+    G_CFG.STRICT_NON_DESTRUCTIVE_MODE = true;
+    G_CFG.UNIFY_FIGURE_TABLE_CAPTIONS = false;
+    G_CFG.UNIFIED_CAPTION_LABEL = "图表";
+    G_CFG.GLOBAL_SOURCE_SPACING_PASS = true;
+
+    G_STYLE = {};
+    G_STYLE.BODY = "统一格式-正文";
+    G_STYLE.HEADING1 = "统一格式-一级标题";
+    G_STYLE.HEADING2 = "统一格式-二级标题";
+    G_STYLE.HEADING3 = "统一格式-三级标题";
+    G_STYLE.FOOTNOTE = "统一格式-脚注";
+    G_STYLE.HEADER = "统一格式-页眉";
+    G_STYLE.FOOTER = "统一格式-页脚";
+    G_STYLE.FIGURE = "统一格式-图片";
+    G_STYLE.CAPTION = "统一格式-图表题注";
+    G_STYLE.SOURCE = "统一格式-资料来源";
+    G_STYLE.TABLE = "统一格式-表格";
+
+    G_W = {};
+    G_W.STYLE_NORMAL = -1;
+    G_W.STYLE_TYPE_PARAGRAPH = 1;
+    G_W.UNIT_PARAGRAPH = 4;
+    G_W.OUTLINE_LEVEL_1 = 1;
+    G_W.OUTLINE_LEVEL_2 = 2;
+    G_W.OUTLINE_LEVEL_3 = 3;
+    G_W.OUTLINE_LEVEL_BODY_TEXT = 10;
+    G_W.LINE_SPACE_SINGLE = 0;
+    G_W.LINE_SPACE_EXACTLY = 4;
+    G_W.ALIGN_PARAGRAPH_LEFT = 0;
+    G_W.ALIGN_PARAGRAPH_CENTER = 1;
+    G_W.ALIGN_PARAGRAPH_JUSTIFY = 3;
+    G_W.ALIGN_ROW_CENTER = 1;
+    G_W.CELL_ALIGN_VERTICAL_CENTER = 1;
+    G_W.COLOR_BLACK = 0;
+    G_W.MAIN_TEXT_STORY = 1;
+    G_W.FOOTNOTES_STORY = 2;
+    G_W.ENDNOTES_STORY = 3;
+    G_W.TEXT_FRAME_STORY = 5;
+    G_W.EVEN_PAGES_HEADER_STORY = 6;
+    G_W.PRIMARY_HEADER_STORY = 7;
+    G_W.EVEN_PAGES_FOOTER_STORY = 8;
+    G_W.PRIMARY_FOOTER_STORY = 9;
+    G_W.FIRST_PAGE_HEADER_STORY = 10;
+    G_W.FIRST_PAGE_FOOTER_STORY = 11;
+    G_W.GOTO_PAGE = 1;
+    G_W.GOTO_ABSOLUTE = 1;
+    G_W.STATISTIC_PAGES = 2;
+    G_W.WITHIN_TABLE = 12;
+    G_W.FIELD_SEQUENCE = 12;
+    G_W.RELATIVE_HORIZONTAL_POSITION_MARGIN = 0;
+    G_W.SHAPE_CENTER = -999995;
+}
+
+// ======================================================
+// 一、通用兼容辅助函数
+// ======================================================
+
+function getActiveDocument() {
+    try { return Application.ActiveDocument; } catch (e1) {}
+    try { return ActiveDocument; } catch (e2) {}
+    throw new Error("无法取得当前活动文档。");
+}
+
+function getSelection() {
+    try { return Application.Selection; } catch (e1) {}
+    try { return Selection; } catch (e2) {}
+    throw new Error("无法取得当前选区。");
+}
+
+function collectionItem(collection, key) {
+    if (!collection) return null;
+    try { return collection.Item(key); } catch (e1) {}
+    try { return collection.Item(key, undefined); } catch (e2) {}
+    try { return collection[key]; } catch (e3) {}
+    return null;
+}
+
+function collectionCount(collection) {
+    if (!collection) return 0;
+    try { return Number(collection.Count) || 0; } catch (e) { return 0; }
+}
+
+function duplicateRange(range) {
+    if (!range) return null;
+    try { return range.Duplicate; } catch (e1) {}
+    try { return range.Duplicate(); } catch (e2) {}
+    return null;
+}
+
+function safeReset(object) {
+    if (!object) return false;
+    try { object.Reset(); return true; } catch (e1) {}
+    return false;
+}
+
+function safeSet(object, propertyName, value) {
+    if (!object) return false;
+    try {
+        object[propertyName] = value;
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
+function safeGet(object, propertyName, defaultValue) {
+    if (!object) return defaultValue;
+    try {
+        var value = object[propertyName];
+        return (value === undefined || value === null) ? defaultValue : value;
+    } catch (e) {
+        return defaultValue;
+    }
+}
+
+function showMessage(text, title) {
+    try {
+        if (Application && typeof Application.MsgBox === "function") {
+            Application.MsgBox(text, 0, title || "WPS JS 宏");
+            return;
+        }
+    } catch (e1) {}
+    try { alert(text); } catch (e2) {}
+}
+
+function errorNumber(error) {
+    if (!error) return "未知";
+    return error.number || error.code || error.errno || "未知";
+}
+
+function errorDescription(error) {
+    if (!error) return "未知错误";
+    return error.message || error.description || String(error);
+}
+
+function rangeStart(range) {
+    return Number(safeGet(range, "Start", 0));
+}
+
+function rangeEnd(range) {
+    return Number(safeGet(range, "End", 0));
+}
+
+function rangeStoryType(range) {
+    return Number(safeGet(range, "StoryType", 0));
+}
+
+function setRangeBounds(range, start, end) {
+    if (!range) return false;
+    try { range.SetRange(start, end); return true; } catch (e1) {}
+    var ok1 = safeSet(range, "Start", start);
+    var ok2 = safeSet(range, "End", end);
+    return ok1 && ok2;
+}
+
+function documentRange(doc, start, end) {
+    try { return doc.Range(start, end); } catch (e1) {}
+    try { return doc.Range({ Start: start, End: end }); } catch (e2) {}
+    throw new Error("WPS 无法创建文档范围：" + start + "-" + end);
+}
+
+function getRangeText(range) {
+    try { return String(range.Text || ""); } catch (e) { return ""; }
+}
+
+function getStoryRange(doc, storyType) {
+    try { return collectionItem(doc.StoryRanges, storyType); } catch (e) { return null; }
+}
+
+function getNormalStyle(doc) {
+    var styles = doc.Styles;
+    var style = collectionItem(styles, G_W.STYLE_NORMAL);
+    if (style) return style;
+    style = collectionItem(styles, "正文");
+    if (style) return style;
+    style = collectionItem(styles, "Normal");
+    if (style) return style;
+    throw new Error("无法取得 WPS 的‘正文/Normal’基础样式。");
+}
+
+function applyStyleToRange(targetRange, styleName) {
+    var doc = getActiveDocument();
+    var style = collectionItem(doc.Styles, styleName);
+    if (!style) throw new Error("样式不存在：" + styleName);
+
+    try { targetRange.Style = style; return true; } catch (e1) {}
+    try { targetRange.Style = styleName; return true; } catch (e2) {}
+    throw new Error("无法将样式应用到段落：" + styleName);
+}
+
+function applyFontFamilyOnly(font) {
+    if (!font) return;
+
+    // WPS 对修订片段、字符样式和混合字体 Range 的脚本字体处理并不完全一致。
+    // 先用 Name 统一全部脚本，再分别覆盖西文和东亚字体，最后再次锁定中文字体。
+    safeSet(font, "Name", "仿宋_GB2312");
+    safeSet(font, "NameFarEast", "仿宋_GB2312");
+    safeSet(font, "NameAscii", "Times New Roman");
+    safeSet(font, "NameOther", "Times New Roman");
+    safeSet(font, "NameBi", "Times New Roman");
+    safeSet(font, "NameFarEast", "仿宋_GB2312");
+}
+
+function applyFont(font, size, bold) {
+    if (!font) return;
+    applyFontFamilyOnly(font);
+    safeSet(font, "Size", size);
+    safeSet(font, "Bold", !!bold);
+    safeSet(font, "Color", G_W.COLOR_BLACK);
+}
+
+function applyParagraphBase(paragraphFormat, outlineLevel, alignment, lineRule, lineSpacing) {
+    if (!paragraphFormat) return;
+    safeSet(paragraphFormat, "OutlineLevel", outlineLevel);
+    safeSet(paragraphFormat, "LineSpacingRule", lineRule);
+    if (lineSpacing !== null && lineSpacing !== undefined) {
+        safeSet(paragraphFormat, "LineSpacing", lineSpacing);
+    }
+    safeSet(paragraphFormat, "Alignment", alignment);
+    safeSet(paragraphFormat, "SpaceBeforeAuto", false);
+    safeSet(paragraphFormat, "SpaceAfterAuto", false);
+    safeSet(paragraphFormat, "SpaceBefore", 0);
+    safeSet(paragraphFormat, "SpaceAfter", 0);
+}
+
+function rangeInformation(range, infoType) {
+    if (!range) return false;
+
+    try {
+        if (typeof range.Information === "function") {
+            return !!range.Information(infoType);
+        }
+    } catch (e1) {}
+
+    try {
+        if (range.Information && range.Information[infoType] !== undefined) {
+            return !!range.Information[infoType];
+        }
+    } catch (e2) {}
+
+    if (G_W && infoType === G_W.WITHIN_TABLE) {
+        try {
+            if (range.Tables && collectionCount(range.Tables) > 0) return true;
+        } catch (e3) {}
+        try {
+            if (range.Cells && collectionCount(range.Cells) > 0) return true;
+        } catch (e4) {}
+    }
+
+    return false;
+}
+
+function RangeContainsOrTouchesTable(targetRange) {
+    if (!targetRange) return false;
+
+    try {
+        if (targetRange.Tables && collectionCount(targetRange.Tables) > 0) return true;
+    } catch (e1) {}
+
+    try {
+        if (targetRange.Cells && collectionCount(targetRange.Cells) > 0) return true;
+    } catch (e2) {}
+
+    try {
+        if (rangeInformation(targetRange, G_W.WITHIN_TABLE)) return true;
+    } catch (e3) {}
+
+    try {
+        if (getRangeText(targetRange).indexOf("\u0007") >= 0) return true;
+    } catch (e4) {}
+
+    // WPS 某些版本对段落 Range 的 Tables/Cells/Information 会误报，
+    // 最后再按文档中真实表格的起止位置做一次兜底判断。
+    if (RangeIntersectsAnyDocumentTable(targetRange)) return true;
+
+    return false;
+}
+
+function RangeIntersectsAnyDocumentTable(targetRange) {
+    if (!targetRange) return false;
+
+    var doc;
+    try { doc = getActiveDocument(); } catch (e0) { return false; }
+
+    var tables = doc.Tables;
+    var targetStart = rangeStart(targetRange);
+    var targetEnd = rangeEnd(targetRange);
+    var targetStory = rangeStoryType(targetRange);
+
+    for (var i = 1; i <= collectionCount(tables); i++) {
+        var table = collectionItem(tables, i);
+        if (!table || !table.Range) continue;
+        if (rangeStoryType(table.Range) !== targetStory) continue;
+
+        var tableStart = rangeStart(table.Range);
+        var tableEnd = rangeEnd(table.Range);
+
+        if (targetStart < tableEnd && targetEnd > tableStart) return true;
+    }
+
+    return false;
+}
+
+function PositionTouchesTable(doc, position) {
+    var contentStart = rangeStart(doc.Content);
+    var contentEnd = rangeEnd(doc.Content);
+    var probeStart = Math.max(contentStart, Number(position) - 1);
+    var probeEnd = Math.min(contentEnd, Number(position) + 1);
+
+    if (probeEnd <= probeStart) return false;
+
+    try {
+        return RangeContainsOrTouchesTable(documentRange(doc, probeStart, probeEnd));
+    } catch (e) {
+        return true;
+    }
+}
+
+function RangesIntersect(rangeA, rangeB) {
+    if (!rangeA || !rangeB) return false;
+    if (rangeStoryType(rangeA) !== rangeStoryType(rangeB)) return false;
+    return rangeStart(rangeA) < rangeEnd(rangeB) && rangeEnd(rangeA) > rangeStart(rangeB);
+}
+
+function IntersectRanges(rangeA, rangeB) {
+    if (!RangesIntersect(rangeA, rangeB)) return null;
+    var result = duplicateRange(rangeA);
+    if (!result) return null;
+    setRangeBounds(
+        result,
+        Math.max(rangeStart(rangeA), rangeStart(rangeB)),
+        Math.min(rangeEnd(rangeA), rangeEnd(rangeB))
+    );
+    return result;
+}
+
+
+// ======================================================
+// 表格完整性快照：只读取，不修改文档
+// ======================================================
+function CaptureTableIntegritySnapshot(doc) {
+    var snapshot = [];
+    var tables = doc.Tables;
+
+    for (var i = 1; i <= collectionCount(tables); i++) {
+        var table = collectionItem(tables, i);
+        if (!table || !table.Range) {
+            snapshot.push("<missing-table>");
+            continue;
+        }
+
+        var cells = table.Range.Cells;
+        var parts = [];
+        parts.push("cells=" + collectionCount(cells));
+
+        try { parts.push("rows=" + collectionCount(table.Rows)); } catch (e1) { parts.push("rows=?"); }
+        try { parts.push("cols=" + collectionCount(table.Columns)); } catch (e2) { parts.push("cols=?"); }
+
+        for (var c = 1; c <= collectionCount(cells); c++) {
+            var cell = collectionItem(cells, c);
+            var textValue = "";
+            try { textValue = String(cell.Range.Text || ""); } catch (e3) {}
+            parts.push(c + ":" + textValue);
+        }
+
+        snapshot.push(parts.join("\u241E"));
+    }
+
+    return snapshot;
+}
+
+function AssertTableIntegrityUnchanged(doc, snapshot, stepName) {
+    var current = CaptureTableIntegritySnapshot(doc);
+    if (current.length !== snapshot.length) {
+        throw new Error(
+            "表格数量发生变化：运行前 " + snapshot.length +
+            " 个，当前 " + current.length + " 个。步骤：" + stepName
+        );
+    }
+
+    for (var i = 0; i < snapshot.length; i++) {
+        if (current[i] !== snapshot[i]) {
+            throw new Error(
+                "第 " + (i + 1) + " 个表格的单元格结构或文字发生变化。步骤：" + stepName
+            );
+        }
+    }
+}
+
+// ======================================================
+// 二、主入口
+// ======================================================
+
+function main() {
+    InitializeGlobals();
+    return FormatWholeDocument();
+}
+
+function FormatWholeDocument() {
+    InitializeGlobals();
+
+    var doc = getActiveDocument();
+    var oldScreenUpdating = true;
+    var oldTrackRevisions = false;
+    var oldTrackFormatting = null;
+    var currentStep = "初始化";
+    var caughtError = null;
+    var tableSnapshot = CaptureTableIntegritySnapshot(doc);
+    var sourceSpacingStats = { sourcesFound: 0, spacingApplied: 0 };
+
+    try {
+        oldScreenUpdating = safeGet(Application, "ScreenUpdating", true);
+        safeSet(Application, "ScreenUpdating", false);
+
+        // 保存并临时关闭修订跟踪。格式化过程中若保持修订开启，
+        // WPS 会把字体和段落样式变化记录为格式修订，导致新旧字体交替显示。
+        oldTrackRevisions = !!safeGet(doc, "TrackRevisions", false);
+        safeSet(doc, "TrackRevisions", false);
+
+        try {
+            oldTrackFormatting = safeGet(Application.Options, "TrackFormatting", null);
+            if (oldTrackFormatting !== null) {
+                safeSet(Application.Options, "TrackFormatting", false);
+            }
+        } catch (ignoreTrackFormatting) {}
+
+        currentStep = "1. 获取刷新范围";
+        var mainScope = GetMainFormatRange(doc);
+        if (!mainScope) throw new Error("没有取得有效的格式刷新范围。");
+        if (rangeStart(mainScope) >= rangeEnd(mainScope)) {
+            throw new Error("指定的刷新范围为空，请检查页码或选区。");
+        }
+
+        currentStep = "2. 创建正文样式";
+        FormatBodyText();
+
+        currentStep = "3. 创建标题样式";
+        FormatHeadings();
+
+        currentStep = "4. 创建脚注样式";
+        FormatFootnotes();
+
+        currentStep = "5. 创建页眉页脚样式";
+        FormatHeaderFooter();
+
+        currentStep = "6. 创建图片和题注样式";
+        FormatFigureCaptionStyles();
+
+        currentStep = "7. 刷新文字样式";
+        RefreshStyle(mainScope);
+        AssertTableIntegrityUnchanged(doc, tableSnapshot, currentStep);
+
+        currentStep = "8. 仅格式化现有图表题注";
+        FormatExistingCaptionParagraphsOnly(mainScope);
+        AssertTableIntegrityUnchanged(doc, tableSnapshot, currentStep);
+
+        currentStep = "9. 严格安全格式化表格";
+        FormatTablesComprehensive(mainScope);
+        AssertTableIntegrityUnchanged(doc, tableSnapshot, currentStep);
+
+        currentStep = "10. 格式化图片（不移动题注）";
+        FormatFiguresComprehensive(mainScope);
+        AssertTableIntegrityUnchanged(doc, tableSnapshot, currentStep);
+
+        currentStep = "11. 全局校正资料来源后的正文间距";
+        if (G_CFG.GLOBAL_SOURCE_SPACING_PASS) {
+            sourceSpacingStats = FormatAllSourceFollowingSpacing(mainScope);
+        }
+        AssertTableIntegrityUnchanged(doc, tableSnapshot, currentStep);
+
+        currentStep = "12. 强制统一全部可见文字字体";
+        ForceFontFamilyAcrossDocument(mainScope);
+        AssertTableIntegrityUnchanged(doc, tableSnapshot, currentStep);
+
+        currentStep = "13. 最终表格完整性校验";
+        AssertTableIntegrityUnchanged(doc, tableSnapshot, currentStep);
+    } catch (e) {
+        caughtError = e;
+    } finally {
+        // 无论成功或失败，都恢复用户原来的修订跟踪与屏幕刷新设置。
+        try {
+            if (oldTrackFormatting !== null) {
+                safeSet(Application.Options, "TrackFormatting", oldTrackFormatting);
+            }
+        } catch (ignoreRestoreTrackFormatting) {}
+        safeSet(doc, "TrackRevisions", oldTrackRevisions);
+        safeSet(Application, "ScreenUpdating", oldScreenUpdating);
+    }
+
+    if (caughtError) {
+        showMessage(
+            "出错步骤：" + currentStep + "\n\n" +
+            "错误号：" + errorNumber(caughtError) + "\n" +
+            "错误说明：" + errorDescription(caughtError) +
+            "\n\n请立即按 Ctrl+Z 撤销本次宏操作，并不要保存当前文档。",
+            "格式统一失败"
+        );
+        return false;
+    }
+
+    showMessage(
+        "全文格式统一完成！\n\n" +
+        "资料来源段：" + sourceSpacingStats.sourcesFound + " 条；" +
+        "已为后续正文设置段前 0.5 行：" + sourceSpacingStats.spacingApplied + " 处。\n" +
+        "已临时关闭修订跟踪并强制统一中西文字体；未移动题注、未改写题注编号，也未改变表格内容。",
+        "WPS JS 宏"
+    );
+    return true;
+}
+
+// ======================================================
+// 三、创建和配置样式
+// ======================================================
+
+function EnsureParagraphStyle(styleName, baseStyle) {
+    var doc = getActiveDocument();
+    var styles = doc.Styles;
+    var style = collectionItem(styles, styleName);
+
+    if (!style) {
+        try { style = styles.Add(styleName, G_W.STYLE_TYPE_PARAGRAPH); } catch (e1) {}
+        if (!style) {
+            try { style = styles.Add(styleName); } catch (e2) {}
+        }
+        if (!style) throw new Error("无法创建段落样式：" + styleName);
+
+        var baseName = safeGet(baseStyle, "NameLocal", null) || safeGet(baseStyle, "Name", null);
+        if (baseName) safeSet(style, "BaseStyle", baseName);
+    }
+
+    safeSet(style, "AutomaticallyUpdate", false);
+    return style;
+}
+
+function FormatBodyText() {
+    var doc = getActiveDocument();
+    var style = EnsureParagraphStyle(G_STYLE.BODY, getNormalStyle(doc));
+    applyFont(style.Font, 14, false);
+    applyParagraphBase(
+        style.ParagraphFormat,
+        G_W.OUTLINE_LEVEL_BODY_TEXT,
+        G_W.ALIGN_PARAGRAPH_JUSTIFY,
+        G_W.LINE_SPACE_EXACTLY,
+        28
+    );
+    safeSet(style.ParagraphFormat, "LeftIndent", 0);
+    safeSet(style.ParagraphFormat, "RightIndent", 0);
+    safeSet(style.ParagraphFormat, "FirstLineIndent", 28);
+}
+
+function FormatHeadings() {
+    ConfigureHeadingStyle(G_STYLE.HEADING1, 15, G_W.OUTLINE_LEVEL_1);
+    ConfigureHeadingStyle(G_STYLE.HEADING2, 14, G_W.OUTLINE_LEVEL_2);
+    ConfigureHeadingStyle(G_STYLE.HEADING3, 14, G_W.OUTLINE_LEVEL_3);
+}
+
+function ConfigureHeadingStyle(styleName, fontSize, outlineLevel) {
+    var doc = getActiveDocument();
+    var style = EnsureParagraphStyle(styleName, getNormalStyle(doc));
+    applyFont(style.Font, fontSize, true);
+    applyParagraphBase(
+        style.ParagraphFormat,
+        outlineLevel,
+        G_W.ALIGN_PARAGRAPH_JUSTIFY,
+        G_W.LINE_SPACE_EXACTLY,
+        28
+    );
+    safeSet(style.ParagraphFormat, "LeftIndent", 0);
+    safeSet(style.ParagraphFormat, "RightIndent", 0);
+    safeSet(style.ParagraphFormat, "FirstLineIndent", 28);
+}
+
+function FormatFootnotes() {
+    var doc = getActiveDocument();
+    var style = EnsureParagraphStyle(G_STYLE.FOOTNOTE, getNormalStyle(doc));
+    applyFont(style.Font, 9, false);
+    applyParagraphBase(
+        style.ParagraphFormat,
+        G_W.OUTLINE_LEVEL_BODY_TEXT,
+        G_W.ALIGN_PARAGRAPH_JUSTIFY,
+        G_W.LINE_SPACE_SINGLE,
+        null
+    );
+    safeSet(style.ParagraphFormat, "AutoAdjustRightIndent", false);
+    safeSet(style.ParagraphFormat, "DisableLineHeightGrid", true);
+    SetParagraphFormatNoIndent(style.ParagraphFormat);
+}
+
+function FormatHeaderFooter() {
+    var doc = getActiveDocument();
+    var baseStyle = getNormalStyle(doc);
+
+    var headerStyle = EnsureParagraphStyle(G_STYLE.HEADER, baseStyle);
+    applyFont(headerStyle.Font, 10.5, true);
+    applyParagraphBase(
+        headerStyle.ParagraphFormat,
+        G_W.OUTLINE_LEVEL_BODY_TEXT,
+        G_W.ALIGN_PARAGRAPH_JUSTIFY,
+        G_W.LINE_SPACE_SINGLE,
+        null
+    );
+    SetParagraphFormatNoIndent(headerStyle.ParagraphFormat);
+
+    var footerStyle = EnsureParagraphStyle(G_STYLE.FOOTER, baseStyle);
+    applyFont(footerStyle.Font, 10.5, false);
+    applyParagraphBase(
+        footerStyle.ParagraphFormat,
+        G_W.OUTLINE_LEVEL_BODY_TEXT,
+        G_W.ALIGN_PARAGRAPH_JUSTIFY,
+        G_W.LINE_SPACE_SINGLE,
+        null
+    );
+    SetParagraphFormatNoIndent(footerStyle.ParagraphFormat);
+}
+
+function FormatFigureCaptionStyles() {
+    var doc = getActiveDocument();
+    var baseStyle = getNormalStyle(doc);
+
+    var figureStyle = EnsureParagraphStyle(G_STYLE.FIGURE, baseStyle);
+    applyFont(figureStyle.Font, 10.5, false);
+    applyParagraphBase(
+        figureStyle.ParagraphFormat,
+        G_W.OUTLINE_LEVEL_BODY_TEXT,
+        G_W.ALIGN_PARAGRAPH_CENTER,
+        G_W.LINE_SPACE_SINGLE,
+        null
+    );
+    safeSet(figureStyle.ParagraphFormat, "AutoAdjustRightIndent", false);
+    safeSet(figureStyle.ParagraphFormat, "DisableLineHeightGrid", true);
+    SetParagraphFormatNoIndent(figureStyle.ParagraphFormat);
+
+    var captionStyle = EnsureParagraphStyle(G_STYLE.CAPTION, baseStyle);
+    applyFont(captionStyle.Font, 12, false);
+    applyParagraphBase(
+        captionStyle.ParagraphFormat,
+        G_W.OUTLINE_LEVEL_BODY_TEXT,
+        G_W.ALIGN_PARAGRAPH_CENTER,
+        G_W.LINE_SPACE_EXACTLY,
+        28
+    );
+    safeSet(captionStyle.ParagraphFormat, "AutoAdjustRightIndent", false);
+    safeSet(captionStyle.ParagraphFormat, "DisableLineHeightGrid", true);
+    SetParagraphFormatTwoCharacterIndent(captionStyle.ParagraphFormat, 12);
+
+    var sourceStyle = EnsureParagraphStyle(G_STYLE.SOURCE, baseStyle);
+    applyFont(sourceStyle.Font, 12, false);
+    applyParagraphBase(
+        sourceStyle.ParagraphFormat,
+        G_W.OUTLINE_LEVEL_BODY_TEXT,
+        G_W.ALIGN_PARAGRAPH_LEFT,
+        G_W.LINE_SPACE_SINGLE,
+        null
+    );
+    safeSet(sourceStyle.ParagraphFormat, "AutoAdjustRightIndent", false);
+    safeSet(sourceStyle.ParagraphFormat, "DisableLineHeightGrid", true);
+    SetParagraphFormatTwoCharacterIndent(sourceStyle.ParagraphFormat, 12);
+
+    EnsureUnifiedCaptionLabel();
+}
+
+function SetParagraphFormatNoIndent(paragraphFormat) {
+    if (!paragraphFormat) return;
+
+    // WPS 同时保存“字符缩进”和“磅值缩进”。
+    // 先清字符值，再清磅值，最后重复一次首行清零，避免属性之间相互回写。
+    safeSet(paragraphFormat, "CharacterUnitLeftIndent", 0);
+    safeSet(paragraphFormat, "CharacterUnitRightIndent", 0);
+    safeSet(paragraphFormat, "CharacterUnitFirstLineIndent", 0);
+
+    safeSet(paragraphFormat, "LeftIndent", 0);
+    safeSet(paragraphFormat, "RightIndent", 0);
+    safeSet(paragraphFormat, "FirstLineIndent", 0);
+
+    safeSet(paragraphFormat, "CharacterUnitLeftIndent", 0);
+    safeSet(paragraphFormat, "CharacterUnitRightIndent", 0);
+    safeSet(paragraphFormat, "CharacterUnitFirstLineIndent", 0);
+    safeSet(paragraphFormat, "LeftIndent", 0);
+    safeSet(paragraphFormat, "RightIndent", 0);
+    safeSet(paragraphFormat, "FirstLineIndent", 0);
+}
+
+function SetParagraphFormatTwoCharacterIndent(paragraphFormat, fontSize) {
+    safeSet(paragraphFormat, "LeftIndent", 0);
+    safeSet(paragraphFormat, "RightIndent", 0);
+    safeSet(paragraphFormat, "FirstLineIndent", fontSize * 2);
+    safeSet(paragraphFormat, "CharacterUnitLeftIndent", 0);
+    safeSet(paragraphFormat, "CharacterUnitRightIndent", 0);
+    safeSet(paragraphFormat, "CharacterUnitFirstLineIndent", 2);
+}
+
+function ForceTwoCharacterIndentRange(targetRange, fontSize) {
+    if (targetRange) SetParagraphFormatTwoCharacterIndent(targetRange.ParagraphFormat, fontSize);
+}
+
+function DisableGridAndAutoRightIndent(targetRange) {
+    if (!targetRange) return;
+    safeSet(targetRange.ParagraphFormat, "AutoAdjustRightIndent", false);
+    safeSet(targetRange.ParagraphFormat, "DisableLineHeightGrid", true);
+}
+
+function ForceNoIndentRange(targetRange) {
+    if (targetRange) SetParagraphFormatNoIndent(targetRange.ParagraphFormat);
+}
+
+// ======================================================
+// 四、刷新正文、脚注、页眉页脚样式
+// ======================================================
+
+function RefreshStyle(mainScope) {
+    var doc = getActiveDocument();
+    var mainStory = duplicateRange(getStoryRange(doc, G_W.MAIN_TEXT_STORY));
+    if (!mainStory) throw new Error("无法取得正文 StoryRange。");
+
+    ApplyMainStoryStyles(mainStory, mainScope);
+    ApplyFootnotesWithinScope(mainScope);
+    ApplyEndnotesWithinScope(mainScope);
+    ApplyHeadersFootersWithinScope(mainScope);
+
+    if (G_CFG.FORMAT_TEXT_FRAMES_AS_BODY) ApplyTextFrameStories();
+}
+
+function ApplyHeadersFootersWithinScope(mainScope) {
+    var doc = getActiveDocument();
+    var sections = doc.Sections;
+
+    for (var i = 1; i <= collectionCount(sections); i++) {
+        var section = collectionItem(sections, i);
+        if (!section || !RangesIntersect(section.Range, mainScope)) continue;
+
+        var headers = section.Headers;
+        for (var j = 1; j <= collectionCount(headers); j++) {
+            var header = collectionItem(headers, j);
+            if (!header || safeGet(header, "Exists", true) === false) continue;
+            if (!ShouldFormatHeaderFooterRange(header.Range)) continue;
+
+            var headerType = rangeStoryType(header.Range);
+            if (headerType === G_W.PRIMARY_HEADER_STORY ||
+                headerType === G_W.EVEN_PAGES_HEADER_STORY ||
+                headerType === G_W.FIRST_PAGE_HEADER_STORY) {
+                ApplyStyleToEveryParagraph(header.Range, G_STYLE.HEADER, true);
+            }
+        }
+
+        var footers = section.Footers;
+        for (var k = 1; k <= collectionCount(footers); k++) {
+            var footer = collectionItem(footers, k);
+            if (!footer || safeGet(footer, "Exists", true) === false) continue;
+            if (!ShouldFormatHeaderFooterRange(footer.Range)) continue;
+
+            var footerType = rangeStoryType(footer.Range);
+            if (footerType === G_W.PRIMARY_FOOTER_STORY ||
+                footerType === G_W.EVEN_PAGES_FOOTER_STORY ||
+                footerType === G_W.FIRST_PAGE_FOOTER_STORY) {
+                ApplyStyleToEveryParagraph(footer.Range, G_STYLE.FOOTER, true);
+            }
+        }
+    }
+}
+
+function ShouldFormatHeaderFooterRange(targetRange) {
+    var storyType = rangeStoryType(targetRange);
+    if (storyType === G_W.FIRST_PAGE_HEADER_STORY ||
+        storyType === G_W.FIRST_PAGE_FOOTER_STORY) {
+        return G_CFG.FORMAT_FIRST_PAGE_HEADER_FOOTER;
+    }
+    return true;
+}
+
+function ApplyTextFrameStories() {
+    var doc = getActiveDocument();
+    var currentStory = getStoryRange(doc, G_W.TEXT_FRAME_STORY);
+    var loopGuard = 0;
+
+    while (currentStory) {
+        ApplyStyleToEveryParagraph(currentStory, G_STYLE.BODY, false);
+
+        var previousStart = rangeStart(currentStory);
+        var previousEnd = rangeEnd(currentStory);
+        var nextStory = safeGet(currentStory, "NextStoryRange", null);
+        if (!nextStory) break;
+        if (rangeStart(nextStory) === previousStart && rangeEnd(nextStory) === previousEnd) break;
+
+        currentStory = nextStory;
+        loopGuard++;
+        if (loopGuard > 10000) break;
+    }
+}
+
+function ApplyMainStoryStyles(storyRange, mainScope) {
+    var workRange = IntersectRanges(storyRange, mainScope);
+    if (!workRange) return;
+
+    var paragraphs = workRange.Paragraphs;
+    for (var i = 1; i <= collectionCount(paragraphs); i++) {
+        var paragraph = collectionItem(paragraphs, i);
+        if (!paragraph || !paragraph.Range) continue;
+
+        // WPS 的 Information 有时误报，因此再检查 Tables、Cells 和单元格结束符。
+        if (RangeContainsOrTouchesTable(paragraph.Range)) continue;
+        if (IsParagraphInSkippedTOC(paragraph)) continue;
+
+        var outlineLevel = getParagraphOutlineLevel(paragraph);
+        if (outlineLevel === G_W.OUTLINE_LEVEL_1) {
+            ApplyParagraphStyleAndClearFormatting(paragraph, G_STYLE.HEADING1, false);
+        } else if (outlineLevel === G_W.OUTLINE_LEVEL_2) {
+            ApplyParagraphStyleAndClearFormatting(paragraph, G_STYLE.HEADING2, false);
+        } else if (outlineLevel === G_W.OUTLINE_LEVEL_3) {
+            ApplyParagraphStyleAndClearFormatting(paragraph, G_STYLE.HEADING3, false);
+        } else {
+            ApplyParagraphStyleAndClearFormatting(paragraph, G_STYLE.BODY, false);
+        }
+    }
+}
+
+function getParagraphOutlineLevel(paragraph) {
+    var value = Number(safeGet(paragraph, "OutlineLevel", 0));
+    if (value) return value;
+    try { return Number(paragraph.Range.ParagraphFormat.OutlineLevel); } catch (e) {}
+    return G_W.OUTLINE_LEVEL_BODY_TEXT;
+}
+
+function ApplyFootnotesWithinScope(mainScope) {
+    var doc = getActiveDocument();
+    var footnotes = doc.Footnotes;
+
+    for (var i = 1; i <= collectionCount(footnotes); i++) {
+        var footnote = collectionItem(footnotes, i);
+        if (!footnote || !RangesIntersect(footnote.Reference, mainScope)) continue;
+        if (IsRangeInSkippedTOC(footnote.Reference)) continue;
+
+        var paragraphs = footnote.Range.Paragraphs;
+        for (var j = 1; j <= collectionCount(paragraphs); j++) {
+            var paragraph = collectionItem(paragraphs, j);
+            if (!paragraph) continue;
+            ApplyParagraphStyleAndClearFormatting(paragraph, G_STYLE.FOOTNOTE, true);
+            DisableGridAndAutoRightIndent(paragraph.Range);
+        }
+    }
+}
+
+function ApplyEndnotesWithinScope(mainScope) {
+    var doc = getActiveDocument();
+    var endnotes = doc.Endnotes;
+
+    for (var i = 1; i <= collectionCount(endnotes); i++) {
+        var endnote = collectionItem(endnotes, i);
+        if (!endnote || !RangesIntersect(endnote.Reference, mainScope)) continue;
+        if (IsRangeInSkippedTOC(endnote.Reference)) continue;
+
+        var paragraphs = endnote.Range.Paragraphs;
+        for (var j = 1; j <= collectionCount(paragraphs); j++) {
+            var paragraph = collectionItem(paragraphs, j);
+            if (!paragraph) continue;
+            ApplyParagraphStyleAndClearFormatting(paragraph, G_STYLE.FOOTNOTE, true);
+            DisableGridAndAutoRightIndent(paragraph.Range);
+        }
+    }
+}
+
+function ApplyParagraphStyleAndClearFormatting(paragraph, styleName, forceNoIndent) {
+    var targetRange = duplicateRange(paragraph.Range);
+    if (!targetRange || RangeContainsOrTouchesTable(targetRange)) return;
+
+    safeReset(targetRange.Font);
+    safeReset(targetRange.ParagraphFormat);
+    applyStyleToRange(targetRange, styleName);
+    if (forceNoIndent) ForceNoIndentRange(targetRange);
+}
+
+function ApplyStyleToEveryParagraph(targetRange, styleName, forceNoIndent) {
+    var paragraphs = targetRange.Paragraphs;
+    for (var i = 1; i <= collectionCount(paragraphs); i++) {
+        var paragraph = collectionItem(paragraphs, i);
+        if (paragraph) ApplyParagraphStyleAndClearFormatting(paragraph, styleName, !!forceNoIndent);
+    }
+}
+
+// ======================================================
+// 五、取得主文档刷新范围
+// ======================================================
+
+function GetMainFormatRange(doc) {
+    var resultRange = null;
+    var totalPages = getTotalPages(doc);
+
+    if (G_CFG.FORMAT_SCOPE_MODE === 1 || G_CFG.SKIP_FIRST_PAGE) {
+        try { doc.Repaginate(); } catch (e) {}
+        totalPages = getTotalPages(doc);
+    }
+
+    if (G_CFG.FORMAT_SCOPE_MODE === 0) {
+        resultRange = duplicateRange(getStoryRange(doc, G_W.MAIN_TEXT_STORY));
+    } else if (G_CFG.FORMAT_SCOPE_MODE === 1) {
+        var startPage = Math.max(1, Number(G_CFG.FORMAT_START_PAGE) || 1);
+        if (startPage > totalPages) throw new Error("起始页超过文档总页数。");
+
+        var endPage = Number(G_CFG.FORMAT_END_PAGE) || totalPages;
+        if (endPage > totalPages) endPage = totalPages;
+        if (endPage < startPage) throw new Error("结束页不能早于起始页。");
+
+        var startRange = goToPage(doc, startPage);
+        var endPosition;
+        if (endPage < totalPages) {
+            endPosition = rangeStart(goToPage(doc, endPage + 1));
+        } else {
+            endPosition = rangeEnd(getStoryRange(doc, G_W.MAIN_TEXT_STORY));
+        }
+        resultRange = documentRange(doc, rangeStart(startRange), endPosition);
+    } else if (G_CFG.FORMAT_SCOPE_MODE === 2) {
+        var selectionRange = duplicateRange(getSelection().Range);
+        if (!selectionRange || rangeStoryType(selectionRange) !== G_W.MAIN_TEXT_STORY) {
+            throw new Error("当前选区必须位于正文区域。");
+        }
+        if (rangeStart(selectionRange) === rangeEnd(selectionRange)) {
+            throw new Error("当前选区为空，请先选择需要刷新的内容。");
+        }
+        resultRange = selectionRange;
+    } else {
+        throw new Error("FORMAT_SCOPE_MODE 只能设置为 0、1 或 2。");
+    }
+
+    if (!resultRange) throw new Error("无法取得主文档刷新范围。");
+
+    if (G_CFG.SKIP_FIRST_PAGE) {
+        if (totalPages < 2) throw new Error("文档只有一页，跳过首页后没有可刷新内容。");
+        var secondPageRange = goToPage(doc, 2);
+        var secondPageStart = rangeStart(secondPageRange);
+
+        if (rangeEnd(resultRange) <= secondPageStart) {
+            throw new Error("指定范围全部位于首页，跳过首页后没有可刷新内容。");
+        }
+        if (rangeStart(resultRange) < secondPageStart) {
+            safeSet(resultRange, "Start", secondPageStart);
+        }
+    }
+
+    return resultRange;
+}
+
+function getTotalPages(doc) {
+    try {
+        var pages = Number(doc.ComputeStatistics(G_W.STATISTIC_PAGES));
+        if (pages > 0) return pages;
+    } catch (e1) {}
+    return 1;
+}
+
+function goToPage(doc, pageNumber) {
+    try { return doc.GoTo(G_W.GOTO_PAGE, G_W.GOTO_ABSOLUTE, pageNumber); } catch (e1) {}
+    try {
+        return doc.GoTo({
+            What: G_W.GOTO_PAGE,
+            Which: G_W.GOTO_ABSOLUTE,
+            Count: pageNumber
+        });
+    } catch (e2) {}
+    throw new Error("WPS 无法跳转到第 " + pageNumber + " 页。");
+}
+
+// ======================================================
+// 六、统一“图/表”题注为“图表”序列
+// ======================================================
+
+function UnifyFigureTableCaptions(mainScope) {
+    FormatExistingCaptionParagraphsOnly(mainScope);
+}
+
+function EnsureUnifiedCaptionLabel() {
+    try {
+        var labels = Application.CaptionLabels;
+        var label = collectionItem(labels, G_CFG.UNIFIED_CAPTION_LABEL);
+        if (!label && labels && typeof labels.Add === "function") {
+            labels.Add(G_CFG.UNIFIED_CAPTION_LABEL);
+        }
+    } catch (e) {
+        // WPS 某些版本未开放 CaptionLabels；SEQ 域仍可直接使用。
+    }
+}
+
+function FormatExistingCaptionParagraphsOnly(mainScope) {
+    if (!mainScope) return;
+
+    var paragraphs = mainScope.Paragraphs;
+    for (var i = 1; i <= collectionCount(paragraphs); i++) {
+        var paragraph = collectionItem(paragraphs, i);
+        if (!paragraph || !paragraph.Range) continue;
+        if (RangeContainsOrTouchesTable(paragraph.Range)) continue;
+        if (IsParagraphInSkippedTOC(paragraph)) continue;
+
+        if (IsFigureTableCaptionRange(paragraph.Range)) {
+            ApplyCaptionStyleToRange(paragraph.Range);
+        }
+    }
+}
+
+function NormalizeCaptionParagraph(paragraph) {
+    if (!paragraph || !paragraph.Range) return;
+    if (RangeContainsOrTouchesTable(paragraph.Range)) return;
+    ApplyCaptionStyleToRange(paragraph.Range);
+}
+
+function AddSequenceField(targetRange, labelText) {
+    // V8 严格安全模式：不插入字段，不改写正文内容。
+    return null;
+}
+
+function UpdateUnifiedCaptionFields(mainScope) {
+    // V8 严格安全模式：不更新或改写题注字段。
+    return;
+}
+
+function FindSupportedCaptionSequenceField(targetRange) {
+    var fields = targetRange.Fields;
+    for (var i = 1; i <= collectionCount(fields); i++) {
+        var field = collectionItem(fields, i);
+        if (field && IsSupportedCaptionSequenceField(field)) return field;
+    }
+    return null;
+}
+
+function IsSupportedCaptionSequenceField(field) {
+    var label = GetSequenceLabelFromField(field);
+    return label === "图" || label === "表" || label === G_CFG.UNIFIED_CAPTION_LABEL;
+}
+
+function IsUnifiedCaptionSequenceField(field) {
+    return GetSequenceLabelFromField(field) === G_CFG.UNIFIED_CAPTION_LABEL;
+}
+
+function GetSequenceLabelFromField(field) {
+    var codeText = "";
+    try { codeText = String(field.Code.Text || ""); } catch (e) { return ""; }
+
+    codeText = codeText.replace(/\r/g, " ").replace(/^\s+|\s+$/g, "");
+    if (codeText.substr(0, 3).toUpperCase() !== "SEQ") return "";
+
+    var remainder = codeText.substr(3).replace(/^\s+/, "");
+    if (!remainder) return "";
+
+    if (remainder.charAt(0) === '"') {
+        var quoteEnd = remainder.indexOf('"', 1);
+        return quoteEnd > 1 ? remainder.substring(1, quoteEnd) : "";
+    }
+
+    var match = remainder.match(/^([^\s\\]+)/);
+    return match ? match[1] : "";
+}
+
+function IsFigureTableCaptionRange(targetRange) {
+    if (!targetRange || RangeContainsOrTouchesTable(targetRange)) return false;
+
+    var sequenceField = FindSupportedCaptionSequenceField(targetRange);
+    if (sequenceField) return true;
+
+    var textRange = duplicateRange(targetRange);
+    if (!textRange) return false;
+
+    if (rangeEnd(textRange) > rangeStart(textRange)) {
+        safeSet(textRange, "End", rangeEnd(textRange) - 1);
+    }
+    if (rangeEnd(textRange) - rangeStart(textRange) > 100) {
+        safeSet(textRange, "End", rangeStart(textRange) + 100);
+    }
+
+    return GetCaptionNumberPrefixLength(getRangeText(textRange)) >= 0;
+}
+
+function GetCaptionNumberPrefixLength(rawText) {
+    if (!rawText) return -1;
+
+    var position = 0;
+    while (position < rawText.length && IsCaptionLeadingSpace(rawText.charAt(position))) position++;
+
+    if (rawText.substr(position, G_CFG.UNIFIED_CAPTION_LABEL.length) === G_CFG.UNIFIED_CAPTION_LABEL) {
+        position += G_CFG.UNIFIED_CAPTION_LABEL.length;
+    } else if (rawText.charAt(position) === "图" || rawText.charAt(position) === "表") {
+        position++;
+    } else {
+        return -1;
+    }
+
+    while (position < rawText.length && IsCaptionLeadingSpace(rawText.charAt(position))) position++;
+
+    var numberStart = position;
+    if (position >= rawText.length || !IsCaptionPrimaryNumberCharacter(rawText.charAt(position))) return -1;
+    position++;
+
+    while (position < rawText.length && IsCaptionNumberContinuationCharacter(rawText.charAt(position))) {
+        position++;
+    }
+
+    return position > numberStart ? position : -1;
+}
+
+function IsCaptionLeadingSpace(characterValue) {
+    return characterValue === " " || characterValue === "\t" ||
+           characterValue === "\u3000" || characterValue === "\u00A0";
+}
+
+function IsCaptionPrimaryNumberCharacter(characterValue) {
+    return /[0-9〇零一二三四五六七八九十百千]/.test(characterValue);
+}
+
+function IsCaptionNumberContinuationCharacter(characterValue) {
+    return IsCaptionPrimaryNumberCharacter(characterValue) || /[-－—.．\/]/.test(characterValue);
+}
+
+function ApplyCaptionStyleToRange(targetRange) {
+    if (!targetRange || RangeContainsOrTouchesTable(targetRange)) return;
+    var styleRange = duplicateRange(targetRange);
+    if (!styleRange) return;
+
+    safeReset(styleRange.Font);
+    safeReset(styleRange.ParagraphFormat);
+    applyStyleToRange(styleRange, G_STYLE.CAPTION);
+    ForceTwoCharacterIndentRange(styleRange, 12);
+    DisableGridAndAutoRightIndent(styleRange);
+}
+
+function ApplySourceStyleToRange(targetRange) {
+    if (!targetRange || RangeContainsOrTouchesTable(targetRange)) return;
+    var styleRange = duplicateRange(targetRange);
+    if (!styleRange) return;
+
+    safeReset(styleRange.Font);
+    safeReset(styleRange.ParagraphFormat);
+    applyStyleToRange(styleRange, G_STYLE.SOURCE);
+    ForceTwoCharacterIndentRange(styleRange, 12);
+    DisableGridAndAutoRightIndent(styleRange);
+}
+
+// ======================================================
+// 七、表格格式：只做非破坏性格式化
+// ======================================================
+
+function ApplySafeTableParagraphFormat(paragraphFormat) {
+    if (!paragraphFormat) return;
+
+    safeSet(paragraphFormat, "Alignment", G_W.ALIGN_PARAGRAPH_CENTER);
+    safeSet(paragraphFormat, "LineSpacingRule", G_W.LINE_SPACE_SINGLE);
+    safeSet(paragraphFormat, "SpaceBeforeAuto", false);
+    safeSet(paragraphFormat, "SpaceAfterAuto", false);
+    safeSet(paragraphFormat, "SpaceBefore", 0);
+    safeSet(paragraphFormat, "SpaceAfter", 0);
+    safeSet(paragraphFormat, "AutoAdjustRightIndent", false);
+    safeSet(paragraphFormat, "DisableLineHeightGrid", true);
+
+    // 先清磅值，再清字符值，再重复首行清零；不使用 Reset。
+    safeSet(paragraphFormat, "LeftIndent", 0);
+    safeSet(paragraphFormat, "RightIndent", 0);
+    safeSet(paragraphFormat, "FirstLineIndent", 0);
+    safeSet(paragraphFormat, "CharacterUnitLeftIndent", 0);
+    safeSet(paragraphFormat, "CharacterUnitRightIndent", 0);
+    safeSet(paragraphFormat, "CharacterUnitFirstLineIndent", 0);
+    safeSet(paragraphFormat, "FirstLineIndent", 0);
+}
+
+function FormatTablesComprehensive(mainScope) {
+    var doc = getActiveDocument();
+    var tables = doc.Tables;
+    var initialSnapshot = CaptureTableIntegritySnapshot(doc);
+
+    for (var tableIndex = 1; tableIndex <= collectionCount(tables); tableIndex++) {
+        var table = collectionItem(tables, tableIndex);
+        if (!table || !table.Range) continue;
+        if (!RangesIntersect(table.Range, mainScope)) continue;
+        if (IsRangeInSkippedTOC(table.Range)) continue;
+
+        var cells = table.Range.Cells;
+        for (var cellIndex = 1; cellIndex <= collectionCount(cells); cellIndex++) {
+            var cell = collectionItem(cells, cellIndex);
+            if (!cell || !cell.Range) continue;
+
+            // 严格禁止：Style、Reset、Text、FormattedText、Delete、Insert。
+            // 只修改直接格式属性。
+            applyFont(cell.Range.Font, 10.5, false);
+            ApplySafeTableParagraphFormat(cell.Range.ParagraphFormat);
+
+            // 多段落单元格逐段兜底，但仍然只改 ParagraphFormat 数值。
+            var paragraphs = cell.Range.Paragraphs;
+            for (var paragraphIndex = 1;
+                 paragraphIndex <= collectionCount(paragraphs);
+                 paragraphIndex++) {
+                var paragraph = collectionItem(paragraphs, paragraphIndex);
+                if (!paragraph || !paragraph.Range) continue;
+                applyFont(paragraph.Range.Font, 10.5, false);
+                ApplySafeTableParagraphFormat(paragraph.Range.ParagraphFormat);
+            }
+
+            safeSet(cell, "VerticalAlignment", G_W.CELL_ALIGN_VERTICAL_CENTER);
+        }
+
+        try {
+            table.Rows.Alignment = G_W.ALIGN_ROW_CENTER;
+        } catch (e1) {
+            var rows = table.Rows;
+            for (var rowIndex = 1; rowIndex <= collectionCount(rows); rowIndex++) {
+                var row = collectionItem(rows, rowIndex);
+                if (row) safeSet(row, "Alignment", G_W.ALIGN_ROW_CENTER);
+            }
+        }
+
+        if (collectionCount(table.Rows) >= 1) {
+            var firstRow = collectionItem(table.Rows, 1);
+            if (firstRow && firstRow.Range && firstRow.Range.Font) {
+                safeSet(firstRow.Range.Font, "Bold", true);
+            }
+        }
+
+        // 仅对最外层表格设置“表后首段段前 0.5 行”。
+        // 该操作只修改表外段落的 SpaceBefore，不移动、复制、删除任何范围。
+        if (Number(safeGet(table, "NestingLevel", 1)) === 1) {
+            FormatFirstParagraphAfterTableSafely(table, mainScope);
+        }
+
+        AssertTableIntegrityUnchanged(doc, initialSnapshot, "格式化第 " + tableIndex + " 个表格");
+    }
+}
+
+
+// ======================================================
+// 七-A、表格后的首段设置段前 0.5 行（WPS 安全实现）
+// ======================================================
+
+function FormatFirstParagraphAfterTableSafely(table, mainScope) {
+    if (!table || !table.Range) return;
+
+    var doc = getActiveDocument();
+    var tableEnd = rangeEnd(table.Range);
+    var firstRange = GetFirstNonTableParagraphAfterTable(doc, table, tableEnd);
+
+    if (!firstRange) return;
+
+    // 与图片共用同一套逻辑：
+    // 1. 若先遇到资料来源，资料来源本身段前为 0；
+    // 2. 从资料来源后继续跨过空段/分页符段；
+    // 3. 第一段普通正文加 0.5 行；
+    // 4. 遇到下一图、表、题注或另一条来源立即停止。
+    FormatFollowingParagraphSequence(firstRange, mainScope);
+}
+
+function GetFirstNonTableParagraphAfterTable(doc, table, tableEnd) {
+    var contentEnd = rangeEnd(doc.Content);
+    var candidate = null;
+
+    // 首选 WPS/Word 的 Range.Next(wdParagraph, 1)。只读取范围，不改文档。
+    try {
+        if (table.Range && typeof table.Range.Next === "function") {
+            candidate = table.Range.Next(G_W.UNIT_PARAGRAPH, 1);
+            candidate = candidate ? duplicateRange(candidate) : null;
+            if (IsSafeParagraphAfterTable(candidate, table, tableEnd)) {
+                return candidate;
+            }
+        }
+    } catch (e1) {}
+
+    // 部分 WPS 版本的 table.Range.End 可能落在结束标记附近。
+    // 从表格末尾向后小范围探测，只接受完全位于表格之外的段落。
+    var maxProbe = Math.min(contentEnd - 1, tableEnd + 12);
+    for (var position = tableEnd; position <= maxProbe; position++) {
+        candidate = GetParagraphRangeAtPosition(doc, position);
+        if (IsSafeParagraphAfterTable(candidate, table, tableEnd)) {
+            return candidate;
+        }
+    }
+
+    return null;
+}
+
+function IsSafeParagraphAfterTable(candidate, table, tableEnd) {
+    if (!candidate || !table || !table.Range) return false;
+    if (rangeStoryType(candidate) !== rangeStoryType(table.Range)) return false;
+
+    // 必须是表格结束位置之后的段落，且不能与原表或任何其他表格相交。
+    if (rangeEnd(candidate) <= tableEnd) return false;
+    if (rangeStart(candidate) < tableEnd) return false;
+    if (RangesIntersect(candidate, table.Range)) return false;
+    if (RangeContainsOrTouchesTable(candidate)) return false;
+    if (getRangeText(candidate).indexOf("\u0007") >= 0) return false;
+
+    return true;
+}
+
+// ======================================================
+// 八、图片、图形和嵌入式对象格式
+// ======================================================
+
+function FormatFiguresComprehensive(mainScope) {
+    if (!G_CFG.FORMAT_FIGURES) return;
+
+    var doc = getActiveDocument();
+    var processedParagraphs = {};
+    var figureIndex = 0;
+    var currentStep = "";
+
+    try {
+        var inlineShapes = doc.InlineShapes;
+        for (var i = 1; i <= collectionCount(inlineShapes); i++) {
+            var inlineFigure = collectionItem(inlineShapes, i);
+            if (!inlineFigure || !IsSupportedInlineFigure(inlineFigure)) continue;
+            if (!inlineFigure.Range || rangeStoryType(inlineFigure.Range) !== G_W.MAIN_TEXT_STORY) continue;
+            if (!RangeWithinScope(inlineFigure.Range, mainScope)) continue;
+            if (RangeContainsOrTouchesTable(inlineFigure.Range)) continue;
+            if (IsRangeInSkippedTOC(inlineFigure.Range)) continue;
+
+            figureIndex++;
+            currentStep = "格式化嵌入式图片段落";
+
+            var figureParagraph = getFirstParagraphRange(inlineFigure.Range);
+            if (!figureParagraph || RangeContainsOrTouchesTable(figureParagraph)) continue;
+
+            var key = rangeStart(figureParagraph) + ":" + rangeEnd(figureParagraph);
+            if (processedParagraphs[key]) continue;
+
+            FormatFigureParagraph(figureParagraph);
+            processedParagraphs[key] = true;
+
+            currentStep = "检查并格式化图片相邻题注（不移动）";
+            EnsureCaptionAboveVisual(rangeStart(figureParagraph), rangeEnd(figureParagraph), mainScope);
+
+            currentStep = "处理图片后的资料来源和间距";
+            var refreshedParagraph = getFirstParagraphRange(inlineFigure.Range) || figureParagraph;
+            FormatAfterVisualObject(refreshedParagraph, mainScope);
+        }
+
+        var shapes = doc.Shapes;
+        for (var j = 1; j <= collectionCount(shapes); j++) {
+            var floatingFigure = collectionItem(shapes, j);
+            if (!floatingFigure || !IsSupportedFloatingFigure(floatingFigure)) continue;
+            if (!floatingFigure.Anchor || rangeStoryType(floatingFigure.Anchor) !== G_W.MAIN_TEXT_STORY) continue;
+            if (!RangeWithinScope(floatingFigure.Anchor, mainScope)) continue;
+            if (RangeContainsOrTouchesTable(floatingFigure.Anchor)) continue;
+            if (IsRangeInSkippedTOC(floatingFigure.Anchor)) continue;
+
+            figureIndex++;
+            currentStep = "水平居中浮动图片";
+            if (G_CFG.CENTER_FLOATING_FIGURES) CenterFloatingFigure(floatingFigure);
+
+            var anchorParagraph = getFirstParagraphRange(floatingFigure.Anchor);
+            if (!anchorParagraph || RangeContainsOrTouchesTable(anchorParagraph)) continue;
+
+            var anchorKey = rangeStart(anchorParagraph) + ":" + rangeEnd(anchorParagraph);
+            if (processedParagraphs[anchorKey]) continue;
+
+            if (!RangeHasVisibleText(anchorParagraph)) {
+                currentStep = "格式化浮动图片锚点段落";
+                FormatFigureParagraph(anchorParagraph);
+            }
+            processedParagraphs[anchorKey] = true;
+
+            currentStep = "检查并格式化图片相邻题注（不移动）";
+            EnsureCaptionAboveVisual(rangeStart(anchorParagraph), rangeEnd(anchorParagraph), mainScope);
+
+            currentStep = "处理图片后的资料来源和间距";
+            var refreshedAnchor = getFirstParagraphRange(floatingFigure.Anchor) || anchorParagraph;
+            FormatAfterVisualObject(refreshedAnchor, mainScope);
+        }
+    } catch (e) {
+        throw new Error(
+            "FormatFiguresComprehensive｜第 " + figureIndex +
+            " 个图片对象｜" + currentStep + "｜" + errorDescription(e)
+        );
+    }
+}
+
+function RangeWithinScope(targetRange, mainScope) {
+    if (!targetRange || !mainScope) return false;
+    if (rangeStoryType(targetRange) !== rangeStoryType(mainScope)) return false;
+
+    var start = rangeStart(targetRange);
+    var end = rangeEnd(targetRange);
+    if (start === end) {
+        return start >= rangeStart(mainScope) && start <= rangeEnd(mainScope);
+    }
+    return RangesIntersect(targetRange, mainScope);
+}
+
+function getFirstParagraphRange(targetRange) {
+    if (!targetRange) return null;
+    try {
+        var paragraph = collectionItem(targetRange.Paragraphs, 1);
+        return paragraph ? duplicateRange(paragraph.Range) : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function IsSupportedInlineFigure(inlineFigure) {
+    var type = Number(safeGet(inlineFigure, "Type", -1));
+    return type === 1 || type === 2 || type === 3 || type === 4 ||
+           type === 12 || type === 13 || type === 14 || type === 15 ||
+           type === 17 || type === 18;
+}
+
+function IsSupportedFloatingFigure(floatingFigure) {
+    var type = Number(safeGet(floatingFigure, "Type", -1));
+    return type === 3 || type === 6 || type === 7 || type === 10 ||
+           type === 11 || type === 13 || type === 21 || type === 24 ||
+           type === 28 || type === 29 || type === 30 || type === 31;
+}
+
+function CenterFloatingFigure(floatingFigure) {
+    safeSet(floatingFigure, "RelativeHorizontalPosition", G_W.RELATIVE_HORIZONTAL_POSITION_MARGIN);
+    safeSet(floatingFigure, "Left", G_W.SHAPE_CENTER);
+}
+
+function FormatFigureParagraph(figureParagraphRange) {
+    if (!figureParagraphRange || RangeContainsOrTouchesTable(figureParagraphRange)) return;
+    safeReset(figureParagraphRange.ParagraphFormat);
+    applyStyleToRange(figureParagraphRange, G_STYLE.FIGURE);
+    ForceNoIndentRange(figureParagraphRange);
+}
+
+function RangeHasVisibleText(targetRange) {
+    var textValue = getRangeText(targetRange);
+
+    // 删除段落标记、单元格结束标记、对象标记、分页符、分节符、
+    // 字段控制符、制表符及各类空格。纯分页符段按“无可见文字”处理。
+    textValue = textValue.replace(/[\u0001\r\u0007\u000B\u000C\u000E\u0013\u0014\u0015\t \u3000\u00A0\u200B\uFEFF]/g, "");
+
+    return textValue.length > 0;
+}
+
+// ======================================================
+// 九、图片题注位置、资料来源和半行间距
+// ======================================================
+
+function EnsureCaptionAboveVisual(visualStart, visualEnd, mainScope) {
+    var doc = getActiveDocument();
+
+    var beforeRange = GetParagraphRangeBeforePosition(doc, visualStart);
+    if (beforeRange &&
+        !RangeContainsOrTouchesTable(beforeRange) &&
+        RangeWithinScope(beforeRange, mainScope) &&
+        IsFigureTableCaptionRange(beforeRange)) {
+        ApplyCaptionStyleToRange(beforeRange);
+        return;
+    }
+
+    var afterRange = GetParagraphRangeAtPosition(doc, visualEnd);
+    if (afterRange &&
+        !RangeContainsOrTouchesTable(afterRange) &&
+        RangeWithinScope(afterRange, mainScope) &&
+        IsFigureTableCaptionRange(afterRange)) {
+        ApplyCaptionStyleToRange(afterRange);
+    }
+}
+
+function MoveFormattedParagraphBeforePosition(sourceParagraphRange, destinationPosition) {
+    // V8 严格安全模式：WPS 中不复制、不删除、不移动任何段落。
+    return false;
+}
+
+function rollbackInsertedParagraph(doc, destinationPosition, sourceLength) {
+    return false;
+}
+
+function GetParagraphRangeBeforePosition(doc, endPosition) {
+    var contentStart = rangeStart(doc.Content);
+    if (endPosition <= contentStart) return null;
+
+    var probePosition = Math.max(contentStart, endPosition - 1);
+    return GetParagraphRangeAtPosition(doc, probePosition);
+}
+
+function GetParagraphRangeAtPosition(doc, startPosition) {
+    var contentStart = rangeStart(doc.Content);
+    var contentEnd = rangeEnd(doc.Content);
+
+    if (startPosition < contentStart) startPosition = contentStart;
+    if (startPosition >= contentEnd) return null;
+
+    var probeEnd = Math.min(contentEnd, startPosition + 1);
+    if (probeEnd <= startPosition) return null;
+
+    try {
+        var probeRange = documentRange(doc, startPosition, probeEnd);
+        var paragraph = collectionItem(probeRange.Paragraphs, 1);
+        return paragraph ? duplicateRange(paragraph.Range) : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+function FormatAfterVisualObject(visualParagraphRange, mainScope) {
+    if (visualParagraphRange === null || visualParagraphRange === undefined || !mainScope) return false;
+
+    var doc = getActiveDocument();
+    var visualRange = null;
+
+    // 向后兼容旧调用：若传入图片段落 End 数值，用 End-1 取得图片原段。
+    if (typeof visualParagraphRange === "number") {
+        var contentStart = rangeStart(doc.Content);
+        visualRange = GetParagraphRangeAtPosition(
+            doc,
+            Math.max(contentStart, Number(visualParagraphRange) - 1)
+        );
+    } else {
+        visualRange = duplicateRange(visualParagraphRange) || visualParagraphRange;
+    }
+
+    if (!visualRange) return false;
+
+    // V12：不再使用 Range.Next 或字符位置探测。
+    // 实测 WPS 在“来源后空段”场景会让 Range.Next 越过第一段正文，
+    // 因此直接使用 mainScope.Paragraphs 的稳定索引顺序。
+    var paragraphs = null;
+    try { paragraphs = mainScope.Paragraphs; } catch (e1) { return false; }
+
+    var visualIndex = FindParagraphIndexByRange(paragraphs, visualRange);
+    if (visualIndex < 1) return false;
+
+    return FormatFollowingParagraphSequenceByIndex(
+        paragraphs,
+        visualIndex + 1,
+        mainScope,
+        false
+    );
+}
+
+function IsParagraphStrictlyAfterVisual(candidateRange, visualParagraphRange) {
+    if (!candidateRange || !visualParagraphRange) return false;
+    if (rangeStoryType(candidateRange) !== rangeStoryType(visualParagraphRange)) return false;
+
+    var visualStart = rangeStart(visualParagraphRange);
+    var visualEnd = rangeEnd(visualParagraphRange);
+    var candidateStart = rangeStart(candidateRange);
+    var candidateEnd = rangeEnd(candidateRange);
+
+    // 同一段或与图片段重叠都不接受；下一段通常从 visualEnd 开始。
+    if (candidateStart === visualStart && candidateEnd === visualEnd) return false;
+    if (candidateEnd <= visualEnd) return false;
+    if (candidateStart < visualEnd) return false;
+    if (RangesIntersect(candidateRange, visualParagraphRange)) return false;
+
+    return true;
+}
+
+function IsSourceRange(sourceRange) {
+    if (!sourceRange || RangeContainsOrTouchesTable(sourceRange)) return false;
+
+    var probeRange = duplicateRange(sourceRange);
+    if (!probeRange) return false;
+
+    var probeEnd = Math.min(rangeEnd(probeRange), rangeStart(probeRange) + 50);
+    safeSet(probeRange, "End", probeEnd);
+
+    var textValue = getRangeText(probeRange)
+        .replace(/\r/g, "")
+        .replace(/\u0007/g, "")
+        .replace(/\u000B/g, "")
+        .replace(/\t/g, "")
+        .replace(/ /g, "")
+        .replace(/\u3000/g, "")
+        .replace(/\u00A0/g, "")
+        .replace(/^\s+|\s+$/g, "");
+
+    var lowerText = textValue.toLowerCase();
+    return textValue.substr(0, 4) === "资料来源" ||
+           textValue.substr(0, 4) === "数据来源" ||
+           textValue.substr(0, 4) === "图表来源" ||
+           textValue.substr(0, 2) === "来源" ||
+           lowerText.substr(0, 6) === "source";
+}
+
+// ======================================================
+// 九-A、资料来源后向后扫描（图片、表格共用）
+// ======================================================
+
+function ClearRangeBeforeSpacing(targetRange) {
+    if (!targetRange || RangeContainsOrTouchesTable(targetRange)) return;
+
+    var paragraphFormat = targetRange.ParagraphFormat;
+    safeSet(paragraphFormat, "SpaceBeforeAuto", false);
+    safeSet(paragraphFormat, "LineUnitBefore", 0);
+    safeSet(paragraphFormat, "SpaceBefore", 0);
+}
+
+function IsVisualOrTableBoundaryRange(targetRange) {
+    if (!targetRange) return true;
+
+    if (RangeContainsOrTouchesTable(targetRange)) return true;
+
+    try {
+        if (targetRange.InlineShapes &&
+            collectionCount(targetRange.InlineShapes) > 0) {
+            return true;
+        }
+    } catch (e1) {}
+
+    // 浮动图片不属于 Range.InlineShapes，按锚点位置单独判断。
+    var doc;
+    try { doc = getActiveDocument(); } catch (e2) { return false; }
+
+    var targetStart = rangeStart(targetRange);
+    var targetEnd = rangeEnd(targetRange);
+    var targetStory = rangeStoryType(targetRange);
+    var shapes = doc.Shapes;
+
+    for (var i = 1; i <= collectionCount(shapes); i++) {
+        var shape = collectionItem(shapes, i);
+        if (!shape || !shape.Anchor) continue;
+        if (rangeStoryType(shape.Anchor) !== targetStory) continue;
+
+        var anchorPosition = rangeStart(shape.Anchor);
+        if (anchorPosition >= targetStart && anchorPosition < targetEnd) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+function IsEligibleFollowingTextParagraph(targetRange) {
+    if (!targetRange) return false;
+    if (rangeStoryType(targetRange) !== G_W.MAIN_TEXT_STORY) return false;
+    if (IsVisualOrTableBoundaryRange(targetRange)) return false;
+    if (IsFigureTableCaptionRange(targetRange)) return false;
+    if (IsSourceRange(targetRange)) return false;
+    if (!RangeHasVisibleText(targetRange)) return false;
+    return true;
+}
+
+function GetNextParagraphRange(doc, currentRange) {
+    if (!doc || !currentRange) return null;
+
+    var currentStart = rangeStart(currentRange);
+    var currentEnd = rangeEnd(currentRange);
+    var candidate = null;
+
+    // 首选 Range.Next，只读取范围，不改动文档。
+    try {
+        if (typeof currentRange.Next === "function") {
+            candidate = currentRange.Next(G_W.UNIT_PARAGRAPH, 1);
+            candidate = candidate ? duplicateRange(candidate) : null;
+
+            if (candidate &&
+                rangeStoryType(candidate) === rangeStoryType(currentRange) &&
+                (rangeStart(candidate) > currentStart ||
+                 rangeEnd(candidate) > currentEnd) &&
+                rangeEnd(candidate) > currentEnd) {
+                return candidate;
+            }
+        }
+    } catch (e1) {}
+
+    // WPS 对 Range.Next 支持不一致时，从当前段落末尾小范围向后探测。
+    var contentEnd = rangeEnd(doc.Content);
+    var maxProbe = Math.min(contentEnd - 1, currentEnd + 16);
+
+    for (var position = currentEnd; position <= maxProbe; position++) {
+        candidate = GetParagraphRangeAtPosition(doc, position);
+        if (!candidate) continue;
+        if (rangeStoryType(candidate) !== rangeStoryType(currentRange)) continue;
+
+        if ((rangeStart(candidate) > currentStart ||
+             rangeEnd(candidate) > currentEnd) &&
+            rangeEnd(candidate) > currentEnd) {
+            return candidate;
+        }
+    }
+
+    return null;
+}
+
+// ======================================================
+// 九-A-1、按 Paragraphs 集合索引扫描（V12）
+//
+// 关键原因：WPS 的 Range.Next(wdParagraph, 1) 在“来源段→空段→正文”
+// 结构中可能越过第一段正文。Paragraphs.Item(i) 的顺序与 OOXML 段落顺序
+// 一致，因此这里完全不依赖段落边界归属和 Range.Next。
+// ======================================================
+function FindParagraphIndexByRange(paragraphs, targetRange) {
+    if (!paragraphs || !targetRange) return -1;
+
+    var targetStart = rangeStart(targetRange);
+    var targetEnd = rangeEnd(targetRange);
+    var targetStory = rangeStoryType(targetRange);
+    var count = collectionCount(paragraphs);
+
+    for (var i = 1; i <= count; i++) {
+        var paragraph = collectionItem(paragraphs, i);
+        if (!paragraph || !paragraph.Range) continue;
+
+        var candidate = paragraph.Range;
+        if (rangeStoryType(candidate) !== targetStory) continue;
+
+        var candidateStart = rangeStart(candidate);
+        var candidateEnd = rangeEnd(candidate);
+
+        if (candidateStart === targetStart && candidateEnd === targetEnd) {
+            return i;
+        }
+
+        // WPS 有时返回的图片 Range 只覆盖段内对象字符，不覆盖整段。
+        // 只要目标 Range 完全落在该段内，就认定为同一段。
+        if (candidateStart <= targetStart && candidateEnd >= targetEnd) {
+            return i;
+        }
+
+        if (RangesIntersect(candidate, targetRange)) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+function GetParagraphRangeByIndex(paragraphs, index) {
+    if (!paragraphs || index < 1 || index > collectionCount(paragraphs)) return null;
+
+    var paragraph = collectionItem(paragraphs, index);
+    if (!paragraph || !paragraph.Range) return null;
+
+    return duplicateRange(paragraph.Range) || paragraph.Range;
+}
+
+function FormatFollowingParagraphSequenceByIndex(paragraphs, startIndex, mainScope, sourceAlreadySeen) {
+    if (!paragraphs || !mainScope) return false;
+
+    var count = collectionCount(paragraphs);
+    var sourceSeen = !!sourceAlreadySeen;
+    var maxIndex = Math.min(count, startIndex + 99);
+
+    for (var index = startIndex; index <= maxIndex; index++) {
+        var currentRange = GetParagraphRangeByIndex(paragraphs, index);
+        if (!currentRange) continue;
+
+        if (rangeStoryType(currentRange) !== G_W.MAIN_TEXT_STORY) return false;
+        if (!RangeWithinScope(currentRange, mainScope)) return false;
+        if (IsRangeInSkippedTOC(currentRange)) return false;
+
+        // 下一张表、下一张图片或下一条题注是边界，不能跨越。
+        if (IsVisualOrTableBoundaryRange(currentRange)) return false;
+        if (IsFigureTableCaptionRange(currentRange)) return false;
+
+        if (IsSourceRange(currentRange)) {
+            if (sourceSeen) return false;
+
+            ApplySourceStyleToRange(currentRange);
+            ClearRangeBeforeSpacing(currentRange);
+            sourceSeen = true;
+            continue;
+        }
+
+        // 空段、纯分页符段和无可见文字段只跳过一个真实段落索引。
+        if (!RangeHasVisibleText(currentRange)) {
+            continue;
+        }
+
+        if (IsEligibleFollowingTextParagraph(currentRange)) {
+            SetRangeBeforeSpacing(currentRange, 0.5);
+            return true;
+        }
+
+        return false;
+    }
+
+    return false;
+}
+
+function FormatFollowingParagraphSequence(firstRange, mainScope) {
+    if (!firstRange || !mainScope) return false;
+
+    var doc = getActiveDocument();
+    var currentRange = duplicateRange(firstRange) || firstRange;
+    var sourceSeen = false;
+    var previousStart = -1;
+    var previousEnd = -1;
+
+    // 与 Office 修正版一致，最多扫描 100 个段落，防止异常范围死循环。
+    for (var scanIndex = 0; scanIndex < 100 && currentRange; scanIndex++) {
+        var currentStart = rangeStart(currentRange);
+        var currentEnd = rangeEnd(currentRange);
+
+        if (currentStart === previousStart && currentEnd === previousEnd) return false;
+        previousStart = currentStart;
+        previousEnd = currentEnd;
+
+        if (rangeStoryType(currentRange) !== G_W.MAIN_TEXT_STORY) return false;
+        if (!RangeWithinScope(currentRange, mainScope)) return false;
+        if (IsRangeInSkippedTOC(currentRange)) return false;
+
+        // 下一张表或下一张图片属于边界，不能跨过去给更后面的正文加间距。
+        if (IsVisualOrTableBoundaryRange(currentRange)) return false;
+
+        // 题注属于下一图表的开始边界。
+        if (IsFigureTableCaptionRange(currentRange)) return false;
+
+        if (IsSourceRange(currentRange)) {
+            // 第一条来源属于当前图表：统一样式并确保自身段前为 0。
+            // 再遇到来源说明已进入下一组对象，立即停止。
+            if (sourceSeen) return false;
+
+            ApplySourceStyleToRange(currentRange);
+            ClearRangeBeforeSpacing(currentRange);
+            sourceSeen = true;
+
+            currentRange = GetNextParagraphRange(doc, currentRange);
+            continue;
+        }
+
+        // 空段、纯分页符段、对象标记段等继续向后扫描。
+        if (!RangeHasVisibleText(currentRange)) {
+            currentRange = GetNextParagraphRange(doc, currentRange);
+            continue;
+        }
+
+        // 第一段普通可见正文设置段前 0.5 行，完成后停止。
+        if (IsEligibleFollowingTextParagraph(currentRange)) {
+            SetRangeBeforeSpacing(currentRange, 0.5);
+            return true;
+        }
+
+        return false;
+    }
+
+    return false;
+}
+
+function SetRangeBeforeSpacing(targetRange, lineUnits) {
+    if (!targetRange || RangeContainsOrTouchesTable(targetRange)) return;
+
+    var paragraphFormat = targetRange.ParagraphFormat;
+    safeSet(paragraphFormat, "SpaceBeforeAuto", false);
+
+    // 同时写入行单位和磅值。WPS 某些版本会接受 LineUnitBefore，
+    // 但界面不实际显示；正文固定行距 28 磅，因此 0.5 行按 14 磅落地。
+    safeSet(paragraphFormat, "LineUnitBefore", lineUnits);
+    safeSet(paragraphFormat, "SpaceBefore", 28 * lineUnits);
+}
+
+
+// ======================================================
+// 九-B、全局资料来源后间距校正
+//
+// 设计依据：
+// WPS JS 对 Document.InlineShapes 的枚举并不稳定。实际 DOCX 中即使是
+// 标准 wp:inline 图片，也可能不进入图片分支。因此这里完全不依赖图片对象，
+// 直接遍历正文中的“资料来源”段，并从该段开始复用统一向后扫描逻辑。
+
+// ======================================================
+// 十一、字体最终加固：处理修订片段、字符样式和主题字体残留
+// ======================================================
+
+function ForceFontFamilyOnParagraphRange(paragraphRange) {
+    if (!paragraphRange) return;
+    applyFontFamilyOnly(paragraphRange.Font);
+}
+
+function ForceFontFamilyInParagraphCollection(paragraphs, skipTables, skipTOC) {
+    if (!paragraphs) return;
+
+    for (var i = 1; i <= collectionCount(paragraphs); i++) {
+        var paragraph = collectionItem(paragraphs, i);
+        if (!paragraph || !paragraph.Range) continue;
+        if (skipTOC && IsParagraphInSkippedTOC(paragraph)) continue;
+        if (skipTables && RangeContainsOrTouchesTable(paragraph.Range)) continue;
+        ForceFontFamilyOnParagraphRange(paragraph.Range);
+    }
+}
+
+function ForceFontFamilyInTables(mainScope) {
+    var doc = getActiveDocument();
+    var tables = doc.Tables;
+
+    for (var i = 1; i <= collectionCount(tables); i++) {
+        var table = collectionItem(tables, i);
+        if (!table || !table.Range) continue;
+        if (!RangesIntersect(table.Range, mainScope)) continue;
+        if (IsRangeInSkippedTOC(table.Range)) continue;
+
+        var cells = table.Range.Cells;
+        for (var j = 1; j <= collectionCount(cells); j++) {
+            var cell = collectionItem(cells, j);
+            if (!cell || !cell.Range) continue;
+            // 只设置 Font 属性，不使用 Style、Reset、Text、Delete 或 Insert。
+            applyFontFamilyOnly(cell.Range.Font);
+        }
+    }
+}
+
+function ForceFontFamilyInFootnotesAndEndnotes(mainScope) {
+    var doc = getActiveDocument();
+    var footnotes = doc.Footnotes;
+    var endnotes = doc.Endnotes;
+
+    for (var i = 1; i <= collectionCount(footnotes); i++) {
+        var footnote = collectionItem(footnotes, i);
+        if (!footnote || !footnote.Range || !footnote.Reference) continue;
+        if (!RangesIntersect(footnote.Reference, mainScope)) continue;
+        if (IsRangeInSkippedTOC(footnote.Reference)) continue;
+        ForceFontFamilyInParagraphCollection(footnote.Range.Paragraphs, false, false);
+    }
+
+    for (var j = 1; j <= collectionCount(endnotes); j++) {
+        var endnote = collectionItem(endnotes, j);
+        if (!endnote || !endnote.Range || !endnote.Reference) continue;
+        if (!RangesIntersect(endnote.Reference, mainScope)) continue;
+        if (IsRangeInSkippedTOC(endnote.Reference)) continue;
+        ForceFontFamilyInParagraphCollection(endnote.Range.Paragraphs, false, false);
+    }
+}
+
+function ForceFontFamilyInHeadersAndFooters(mainScope) {
+    var doc = getActiveDocument();
+    var sections = doc.Sections;
+
+    for (var i = 1; i <= collectionCount(sections); i++) {
+        var section = collectionItem(sections, i);
+        if (!section || !section.Range || !RangesIntersect(section.Range, mainScope)) continue;
+
+        var headers = section.Headers;
+        for (var h = 1; h <= collectionCount(headers); h++) {
+            var header = collectionItem(headers, h);
+            if (!header || !safeGet(header, "Exists", false) || !header.Range) continue;
+            if (!ShouldFormatHeaderFooterRange(header.Range)) continue;
+            ForceFontFamilyInParagraphCollection(header.Range.Paragraphs, false, false);
+        }
+
+        var footers = section.Footers;
+        for (var f = 1; f <= collectionCount(footers); f++) {
+            var footer = collectionItem(footers, f);
+            if (!footer || !safeGet(footer, "Exists", false) || !footer.Range) continue;
+            if (!ShouldFormatHeaderFooterRange(footer.Range)) continue;
+            ForceFontFamilyInParagraphCollection(footer.Range.Paragraphs, false, false);
+        }
+    }
+}
+
+function ForceFontFamilyInTextFrames() {
+    if (!G_CFG.FORMAT_TEXT_FRAMES_AS_BODY) return;
+
+    var doc = getActiveDocument();
+    var currentStory = getStoryRange(doc, G_W.TEXT_FRAME_STORY);
+    var guard = 0;
+
+    while (currentStory && guard < 10000) {
+        ForceFontFamilyInParagraphCollection(currentStory.Paragraphs, false, false);
+        var nextStory = safeGet(currentStory, "NextStoryRange", null);
+        if (!nextStory) break;
+        if (rangeStart(nextStory) === rangeStart(currentStory) &&
+            rangeEnd(nextStory) === rangeEnd(currentStory)) break;
+        currentStory = nextStory;
+        guard++;
+    }
+}
+
+function ForceFontFamilyAcrossDocument(mainScope) {
+    if (!mainScope) return;
+
+    // 主文档：表外段落逐段处理，表格单元格另行安全处理。
+    ForceFontFamilyInParagraphCollection(mainScope.Paragraphs, true, true);
+    ForceFontFamilyInTables(mainScope);
+
+    // 其他故事范围。
+    ForceFontFamilyInFootnotesAndEndnotes(mainScope);
+    ForceFontFamilyInHeadersAndFooters(mainScope);
+    ForceFontFamilyInTextFrames();
+}
+
+// ======================================================
+function FormatAllSourceFollowingSpacing(mainScope) {
+    var stats = { sourcesFound: 0, spacingApplied: 0 };
+    if (!mainScope) return stats;
+
+    var paragraphs = null;
+    try { paragraphs = mainScope.Paragraphs; } catch (e1) { return stats; }
+
+    var count = collectionCount(paragraphs);
+    var seen = {};
+
+    for (var i = 1; i <= count; i++) {
+        var sourceRange = GetParagraphRangeByIndex(paragraphs, i);
+        if (!sourceRange) continue;
+        if (rangeStoryType(sourceRange) !== G_W.MAIN_TEXT_STORY) continue;
+        if (!RangeWithinScope(sourceRange, mainScope)) continue;
+        if (RangeContainsOrTouchesTable(sourceRange)) continue;
+        if (IsRangeInSkippedTOC(sourceRange)) continue;
+        if (!IsSourceRange(sourceRange)) continue;
+
+        var key = rangeStart(sourceRange) + ":" + rangeEnd(sourceRange);
+        if (seen[key]) continue;
+        seen[key] = true;
+
+        stats.sourcesFound++;
+
+        ApplySourceStyleToRange(sourceRange);
+        ClearRangeBeforeSpacing(sourceRange);
+
+        // V12：从来源段的真实集合索引 i+1 开始逐段扫描。
+        // sourceAlreadySeen=true，可防止越过第二条来源进入下一组图表。
+        if (FormatFollowingParagraphSequenceByIndex(
+                paragraphs,
+                i + 1,
+                mainScope,
+                true)) {
+            stats.spacingApplied++;
+        }
+    }
+
+    return stats;
+}
+
+// ======================================================
+// 十、目录识别
+// ======================================================
+
+function IsParagraphInSkippedTOC(paragraph) {
+    if (!G_CFG.SKIP_TABLES_OF_CONTENTS) return false;
+    return paragraph && paragraph.Range ? IsRangeInSkippedTOC(paragraph.Range) : false;
+}
+
+function IsRangeInSkippedTOC(targetRange) {
+    if (!G_CFG.SKIP_TABLES_OF_CONTENTS || !targetRange) return false;
+
+    var doc = getActiveDocument();
+    var tablesOfContents = doc.TablesOfContents;
+    for (var i = 1; i <= collectionCount(tablesOfContents); i++) {
+        var toc = collectionItem(tablesOfContents, i);
+        if (toc && toc.Range && RangesIntersect(targetRange, toc.Range)) return true;
+    }
+    return false;
+}

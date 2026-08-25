@@ -1,0 +1,23 @@
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Microsoft Office / WPS temporary and recovery files
+~$*
+*.tmp
+*.temp
+*.bak
+*.wbk
+*.asd
+
+# Local editor and operating-system metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local test documents (macro source and usage guide remain tracked)
+*for test.docx
+*fortest.docx

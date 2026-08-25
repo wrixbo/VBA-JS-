@@ -1,0 +1,278 @@
+
+' ======================================================
+' 主入口：依次调用各个格式化子过程
+' ======================================================
+Sub FormatWholeDocument()
+    Application.ScreenUpdating = False
+    Call FormatBodyText
+    Call FormatHeadings
+    Call FormatFootnotes
+    Call FormatHeaderFooter
+        
+    Call RefreshStyle
+    
+    Call FormatTablesComprehensive
+    
+    Application.ScreenUpdating = True
+    MsgBox "全文格式统一完成！"
+End Sub
+
+' ======================================================
+' 1. 正文格式（修改“正文”样式）
+' ======================================================
+Sub FormatBodyText()
+    With ActiveDocument.Styles(wdStyleNormal).Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 14          ' 四号字 14 磅
+    End With
+    With ActiveDocument.Styles(wdStyleNormal).ParagraphFormat
+        .LineSpacingRule = wdLineSpaceExactly
+        .LineSpacing = 28   ' 行间距为 28 磅固定值
+        .Alignment = wdAlignParagraphJustify   ' 两端对齐
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 28   ' 首行缩进 2 字符（四号字 14 磅 × 2 = 28 磅）
+    End With
+End Sub
+
+' ======================================================
+' 2. 标题格式（修改内置标题样式）
+' ======================================================
+Sub FormatHeadings()
+    ' 一级标题：小三号 15 磅，加粗
+    With ActiveDocument.Styles(wdStyleHeading1).Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 15          ' 小三号 15 磅
+        .Bold = True
+        .Color = wdColorBlack
+    End With
+    With ActiveDocument.Styles(wdStyleHeading1).ParagraphFormat
+        .LineSpacingRule = wdLineSpaceExactly
+        .LineSpacing = 28
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 28   ' 首行缩进 2 字符（四号字 14 磅 × 2 = 28 磅）
+    End With
+    ' 二级标题：继承正文四号（14 磅），只加粗
+    With ActiveDocument.Styles(wdStyleHeading2).Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 14          ' 与正文保持一致
+        .Bold = True
+        .Color = wdColorBlack
+    End With
+    With ActiveDocument.Styles(wdStyleHeading2).ParagraphFormat
+        .LineSpacingRule = wdLineSpaceExactly
+        .LineSpacing = 28
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 28   ' 首行缩进 2 字符（四号字 14 磅 × 2 = 28 磅）
+    End With
+    ' 若有三级、四级标题，可依此类推
+    With ActiveDocument.Styles(wdStyleHeading3).Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 14          ' 与正文保持一致
+        .Bold = True
+        .Color = wdColorBlack
+    End With
+    With ActiveDocument.Styles(wdStyleHeading3).ParagraphFormat
+        .LineSpacingRule = wdLineSpaceExactly
+        .LineSpacing = 28
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 28   ' 首行缩进 2 字符（四号字 14 磅 × 2 = 28 磅）
+    End With
+    ' ----- 强制将大纲级别为 1、2、3 的段落应用对应标题样式 -----
+    Dim para As Paragraph
+    For Each para In ActiveDocument.Paragraphs
+        Select Case para.OutlineLevel
+            Case wdOutlineLevel1
+                para.Style = ActiveDocument.Styles(wdStyleHeading1)
+            Case wdOutlineLevel2
+                para.Style = ActiveDocument.Styles(wdStyleHeading2)
+            Case wdOutlineLevel3
+                para.Style = ActiveDocument.Styles(wdStyleHeading3)
+        End Select
+    Next para
+End Sub
+
+' ======================================================
+' 3. 脚注格式（修改“脚注文本”样式）
+' ======================================================
+Sub FormatFootnotes()
+    On Error Resume Next
+    With ActiveDocument.Styles("脚注文本").Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 9           ' 小五号 9 磅
+    End With
+    With ActiveDocument.Styles("脚注文本").ParagraphFormat
+        .LineSpacingRule = wdLineSpaceSingle
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 0
+    End With
+    On Error GoTo 0
+End Sub
+
+' ======================================================
+' 4. 页眉页脚格式（修改“页眉”和“页脚”样式）
+' ======================================================
+Sub FormatHeaderFooter()
+    ' 页眉
+    With ActiveDocument.Styles("页眉").Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 10.5        ' 五号 10.5 磅
+        .Bold = True
+    End With
+    With ActiveDocument.Styles("页眉").ParagraphFormat
+        .LineSpacingRule = wdLineSpaceSingle
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 0
+    End With
+    ' 页脚
+    With ActiveDocument.Styles("页脚").Font
+        .NameFarEast = "仿宋_GB2312"
+        .NameAscii = "Times New Roman"
+        .Size = 10.5        ' 五号 10.5 磅
+    End With
+    With ActiveDocument.Styles("页脚").ParagraphFormat
+        .LineSpacingRule = wdLineSpaceSingle
+        .Alignment = wdAlignParagraphJustify
+        .SpaceBeforeAuto = False
+        .SpaceAfterAuto = False
+        .SpaceBefore = 0
+        .SpaceAfter = 0
+        .LeftIndent = 0
+        .RightIndent = 0
+        .FirstLineIndent = 0
+    End With
+End Sub
+
+' ======================================================
+' 5. 表格格式（包括表后空 0.5 行）
+' ======================================================
+Sub FormatTablesComprehensive()
+    Dim tbl As Table, cel As Cell, p As Range
+    
+    For Each tbl In ActiveDocument.Tables
+        ' 表格整体居中对齐
+        tbl.Rows.Alignment = wdAlignRowCenter
+        
+        ' 单元格内文字格式
+        For Each cel In tbl.Range.Cells
+            With cel.Range
+                With .Font
+                    .NameFarEast = "仿宋_GB2312"
+                    .NameAscii = "Times New Roman"
+                    .Size = 10.5        ' 五号 10.5 磅
+                End With
+                With .ParagraphFormat
+                    .Reset
+                    .Alignment = wdAlignParagraphCenter
+                    .FirstLineIndent = 0
+                    .LeftIndent = 0
+                    .RightIndent = 0
+                    .LineSpacingRule = wdLineSpaceSingle
+                    .SpaceBeforeAuto = False
+                    .SpaceAfterAuto = False
+                    .SpaceBefore = 0
+                    .SpaceAfter = 0
+                    .FirstLineIndent = 0
+                End With
+            End With
+            ' 垂直居中
+            cel.VerticalAlignment = wdCellAlignVerticalCenter
+        Next cel
+        
+        ' 首行加粗
+        If tbl.Rows.Count >= 1 Then
+            tbl.Rows(1).Range.Font.Bold = True
+        End If
+         
+        ' 表后空 0.5 行（以“行”为单位，精确）
+        Set p = tbl.Range.Next(Unit:=wdParagraph)
+        If Not p Is Nothing Then
+            p.ParagraphFormat.LineUnitBefore = 0.5
+        Else
+            tbl.Range.InsertParagraphAfter
+            Set p = tbl.Range.Next(Unit:=wdParagraph)
+            If Not p Is Nothing Then
+                p.ParagraphFormat.LineUnitBefore = 0.5
+            End If
+        End If
+    Next tbl
+End Sub
+
+Sub RefreshStyle()
+    Dim rng As Range
+    Dim para As Paragraph
+    
+    ' 遍历文档中的所有故事范围（主文档、页眉、页脚、脚注、尾注、文本框等）
+    For Each rng In ActiveDocument.StoryRanges
+        ' 遍历该故事范围内的所有段落
+        For Each para In rng.Paragraphs
+            ' 如果该段落的样式名称与目标匹配，则重新应用该样式
+            Select Case para.Style
+                Case "正文"
+                    If para.OutlineLevel = wdOutlineLevelBodyText Then
+                        para.Style = ActiveDocument.Styles("正文")
+                    End If
+                Case "脚注文本"
+                    para.Style = ActiveDocument.Styles("脚注文本")
+                Case "页眉"
+                    para.Style = ActiveDocument.Styles("页眉")
+            End Select
+        Next para
+        ' 处理该故事范围内的子故事（例如文本框内的文本）
+        Do While Not (rng.NextStoryRange Is Nothing)
+            Set rng = rng.NextStoryRange
+            For Each para In rng.Paragraphs
+                Select Case para.Style
+                    Case "正文"
+                        If para.OutlineLevel = wdOutlineLevelBodyText Then
+                            para.Style = ActiveDocument.Styles("正文")
+                        End If
+                    Case "脚注文本"
+                        para.Style = ActiveDocument.Styles("脚注文本")
+                    Case "页眉"
+                        para.Style = ActiveDocument.Styles("页眉")
+                End Select
+            Next para
+        Loop
+    Next rng
+End Sub
